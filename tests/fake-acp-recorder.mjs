@@ -32,7 +32,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: {
     protocolVersion: 1, agentCapabilities: { loadSession: true },
-    ...(process.env.AGY_TEST_BOOTSTRAP_RECORD ? { authMethods: [{ id: 'cached_token', name: 'Fake cached token' }] } : {}),
+    ...(process.env.AGY_TEST_BOOTSTRAP_RECORD ? { authMethods: ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform']
+      .map(id => ({ id, name: id })) } : {}),
     _meta: { electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null },
   } });
   if (m.method === 'authenticate') send({ jsonrpc: '2.0', id: m.id, result: {} });
