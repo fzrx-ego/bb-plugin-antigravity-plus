@@ -301,6 +301,49 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   assert.equal(malformed.usage.status, 'error');
 });
 
+test('reports regional eligibility failures from agy -p /usage explicitly', async () => {
+  const eligibilityMessage =
+    'Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+
+  const thrown = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      throw Object.assign(new Error('Command failed'), {
+        stdout: JSON.stringify({ conversation_id: '', status: 'ERROR', response: '', error: eligibilityMessage }),
+        stderr: `Error: ${eligibilityMessage}\n`,
+      });
+    },
+  });
+  const parsedThrown = providerUsageResultSchema.parse(thrown);
+  assert.equal(parsedThrown.usage.status, 'error');
+  assert.match(parsedThrown.usage.message, /ineligible in this region/i);
+  assert.match(parsedThrown.usage.message, /ACP threads may still work/i);
+
+  const zeroExitJson = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => ({
+      stdout: JSON.stringify({ status: 'ERROR', error: eligibilityMessage }),
+      stderr: '',
+    }),
+  });
+  assert.deepEqual(zeroExitJson, thrown);
+
+  const plainText = normalizeAntigravityUsageOutput(
+    'Your current account is not eligible for Antigravity, because it is not currently available in your location.',
+  );
+  assert.equal(plainText.usage.status, 'error');
+  assert.match(plainText.usage.message, /ineligible in this region/i);
+
+  const genericFailure = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      throw Object.assign(new Error('network reset'), { stdout: '', stderr: 'connection reset by peer' });
+    },
+  });
+  assert.equal(genericFailure.usage.status, 'error');
+  assert.equal(genericFailure.usage.message, 'Antigravity CLI usage could not be collected.');
+});
+
 test('recognizes authentication failures in usage output', () => {
   assert.equal(normalizeAntigravityUsageOutput('Not signed in').usage.status, 'unauthenticated');
   assert.equal(normalizeAntigravityUsageOutput(JSON.stringify({ status: 'ERROR', error: 'token expired' })).usage.status, 'expired');
