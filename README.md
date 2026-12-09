@@ -28,7 +28,7 @@
 
 BB `0.51+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, and `low` through `xhigh` reasoning, then leaves out the workflow you rely on every day. You fly blind without quota meters or automatic quota and 5xx retries, instructions stop refreshing after reloads, Auto mode, `/plan`, question cards, and thread forking are unavailable, and `/swarm` prints a dead `alt+s` terminal hint.
 
-**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.24`, BB Desktop `0.51.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
+**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.27`, BB Desktop `0.51.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
 
 ## Quick install
 
@@ -84,7 +84,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 | **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** panel tab, composer pill, and readable swarm cards |
 | **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
 | **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
-| **BB `bb-bridge` tools** | ⚠️ Prompts on every `bb-bridge` call in Accept edits | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (like Claude Code) |
+| **BB `bb-bridge` tools** | ⚠️ Prompts on `bb-bridge` calls in Accept edits and on `agy 1.5.26+` lazy `call_mcp_tool` calls | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (eager and `agy 1.5.26+` lazy `call_mcp_tool`) |
 | **Instructions across reloads** | ⚠️ Initial `session/new` prompt only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
 | **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no failure check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
 | **Command cards and safety** | ⚠️ Generic ACP cards, no sandbox-escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only approval, `--sandbox` toggle |
