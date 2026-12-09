@@ -114,6 +114,10 @@ test('deriveProviderOptions always isolates sessions and maps approval and sandb
   assert.ok(provider.experimental_nativeSkillRoots.project.some(
     root => typeof root === 'object' && root.path === '.agents/skills' && root.ancestors === true
   ));
+  assert.ok(provider.experimental_nativeSkillRoots.project.some(
+    root => typeof root === 'object' && root.path === '.agent/skills' && root.ancestors === true
+  ));
+  assert.equal(provider.experimental_resolvesNativeRoots, true, 'installed agy plugins are resolved on the host');
   assert.equal(provider.capabilities.fork, 'tip');
   assert.equal(provider.capabilities.supportsManualCompaction, true);
   assert.equal(provider.models.scope, 'host');

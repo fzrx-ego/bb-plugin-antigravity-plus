@@ -31,9 +31,16 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (process.env.RECORD_FILE) appendFileSync(process.env.RECORD_FILE, line + '\n');
   const m = JSON.parse(line);
   if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: {
-    protocolVersion: 1, agentCapabilities: { loadSession: true },
-    ...(process.env.AGY_TEST_BOOTSTRAP_RECORD ? { authMethods: ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform']
-      .map(id => ({ id, name: id })) } : {}),
+    protocolVersion: 1,
+    agentCapabilities: {
+      loadSession: true,
+      ...(process.env.AGY_TEST_SYSTEM_PROMPT_CAPABILITY === '1'
+        ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+        : {}),
+    },
+    ...(process.env.AGY_TEST_BOOTSTRAP_RECORD
+      ? { authMethods: ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'].map(id => ({ id, name: id })) }
+      : {}),
     _meta: { electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null },
   } });
   if (m.method === 'authenticate') send({ jsonrpc: '2.0', id: m.id, result: {} });
@@ -65,6 +72,35 @@ createInterface({ input: process.stdin }).on('line', line => {
         } });
         send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
       }
+      return;
+    }
+    if (process.env.AGY_TEST_LAZY_MCP === '1') {
+      const rawInput = { Arguments: { msg: 'hello' }, ServerName: 'demo-srv', ToolName: 'ping_demo' };
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_lazy_mcp_1',
+          name: 'call_mcp_tool',
+          args: rawInput,
+          status: 'in_progress',
+          kind: 'execute',
+          title: 'MCP Tool ping_demo',
+          rawInput,
+        },
+      } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_lazy_mcp_1',
+          name: 'call_mcp_tool',
+          status: 'completed',
+          title: 'MCP Tool ping_demo',
+          content: [{ type: 'content', content: { type: 'text', text: '{"pong":"hello"}' } }],
+        },
+      } });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
       return;
     }
     if (process.env.AGY_TEST_BUSY_ONCE === '1') {

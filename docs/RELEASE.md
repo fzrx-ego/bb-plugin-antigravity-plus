@@ -19,7 +19,7 @@ This document defines the repeatable validation, release, and marketplace update
      - Every screenshot in `package.json` `bbMarketplace.screenshots` exists in `assets/screenshots/`, is embedded in `README.md`, is at most 2 MiB, and is at least 1200 px wide (with no unreferenced leftover screenshots).
      - Zero local home paths (`/Users/...`, `/home/...`), personal email addresses, or stale upstream references in tracked files.
      - Every runtime `.ts` module reachable from `server.ts` and `host.ts` imports cleanly in a fresh Node process without creating `.bb` in an isolated home or leaving active timers or handles.
-     - Plugin `.ts` and `.tsx` runtime files contain no shell-enabled subprocess calls (`shell: true`, `exec`/`execSync`, or shell `-c`/`/c` flags), and `dist/` stays untracked in Git.
+     - Plugin `.ts` and `.tsx` runtime files contain no shell-enabled subprocess calls (`shell: true`, `exec`/`execSync`, or shell `-c`/`/c` flags) and no `node:readline` imports (which split JSON-RPC lines on `U+2028`/`U+2029`), `dependencies["@get-bb/plugin-sdk"]` is an exact pin satisfying `engines.bbPluginSdk`, and `dist/` stays untracked in Git.
      - `npm pack --dry-run --ignore-scripts` contains all required entrypoints and excludes `.map`, `.env`, and scratch files.
    - `npm pack --dry-run --ignore-scripts`
 2. **Dependency audit** (`ubuntu-latest` on Node 24):
@@ -85,4 +85,4 @@ When you push a new semver tag (`vX.Y.Z`), the marketplace crawler reads the new
 - `package.json` `bbMarketplace` (`category`, `secondaryCategories`, `screenshots`) -> categories and screenshot gallery (first entry is the hero image; any unknown key or invalid screenshot skips the release update)
 - `PLUGIN_OVERVIEW.md` -> long-form listing overview (`<= 2800` chars locally, hard marketplace max `4000`)
 
-While `get-bb/marketplace` runs with `CRAWL_MODE=shadow`, crawled metadata publishes to `index/shadow/marketplace.json` while live BB Desktop listings read legacy `entries/antigravity-plus.json`. Existing installs still receive new `^0.2.0` tags immediately, and updating live store copy or screenshots while shadow mode is active requires a PR to `get-bb/marketplace` (with the `v1-change` label if `description` changes). Once `get-bb/marketplace` switches to `CRAWL_MODE=live`, no marketplace PR is needed. Keep `docs/marketplace-entry.template.json` synced as a checked reference snapshot.
+`get-bb/marketplace` runs live self-publishing, so the crawled listing replaces the legacy `entries/antigravity-plus.json` record automatically and no pull request to `get-bb/marketplace` is needed. Run `bb plugin publish --check .` before tagging to verify the release metadata and latest crawl status, and keep `docs/marketplace-entry.template.json` synced as a checked reference snapshot.

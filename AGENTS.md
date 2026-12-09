@@ -21,21 +21,49 @@ resumes, forks, changes accounts, or shuts down.
 ## Code ownership
 
 - `runtime-primitives.ts` owns atomic writes, locks, subprocess environment
-  sanitization, and bounded collections. It imports only Node modules.
+  sanitization, newline-only stream framing (`readNewlineLines`, preserving
+  `U+2028`/`U+2029`), and bounded collections. It imports only Node modules.
 - `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
   admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
   admission, auth state, and per-thread policy if forwarding throws.
-- Keep outbound order as `backgroundTasks`, `closeOpenAssistantStream`,
-  `quotaLimits`, then `autoCompactionTracker`. The `ThreadLifecycle` registry
+- Keep outbound order as `profileBindings`, `sessionInstructions`,
+  `recordNativeModes`/`presentModeControlMessage`, then `backgroundTasks`,
+  `closeOpenAssistantStream`, `quotaLimits`, and `autoCompactionTracker`.
+  Running `profileBindings` before `sessionInstructions` ensures a reply
+  rewritten into `STATE_ERROR` or `MISMATCH` does not commit `liveThreads` or
+  drop `releasedThreads` before BB retries. The `ThreadLifecycle` registry
   handles teardown. The SDK pairs worker identity and reset when it opens a
   session, so the staged settings belong to that new worker.
-- `dialect.ts` uses SDK types for items and presentations. Use `detail` and
-  `badge` for tool cards. Let the compiler check the dialect without `as any`.
-- `acp-proxy.ts` owns restore, fork, instruction handling, and denied-permission
-  follow-up on the ACP wire. Route proxy-originated requests through `request()`
-  and session teardown through `clearSession()`. `profile-bindings.ts` binds the
-  BB thread and sessions to their local profile.
+- `background-tasks.ts` preserves persisted records when a non-`ENOENT` read
+  error occurs on `background-tasks.json` instead of overwriting other hosts'
+  tasks on flush or startup GC.
+- `dialect.ts` uses SDK types for items and presentations, exposes
+  `systemPromptParams` for direct `session/new` system prompt delivery when
+  `agy` advertises `_meta.antigravity.systemPrompt.append`, classifies
+  `update_steps` directly into BB's native suppressed `planSteps` item shape
+  (`experimental_planStepsPresentation`), and formats `enter_plan_mode` and
+  `exit_plan_mode` cards. Use `detail` and `badge` for tool cards. Let the
+  compiler check `dialect.ts`, `builtin-provider.ts`, and `auto-compaction.ts`
+  without `as any`.
+- `auto-compaction.ts` owns the single incremental `transcript.jsonl` reader,
+  emitting both automatic compaction cards (`CHECKPOINT`) and BB native `usage`
+  deltas (`PLANNER_RESPONSE` with `status: "DONE"`, summed with SDK
+  `addTokenUsage` and reset on `session.reset`) without double-reading the file.
+- `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
+  (capturing `session/new` `_meta` instructions and falling back to
+  `<system_instructions>` lifting), and denied-permission follow-up on the ACP
+  wire. Route proxy-originated requests through `request()` and session
+  teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
+  and sessions to their local profile.
+- `agy-plugins.ts` owns the `agy` plugin layout (manifest locations, `skills` entries,
+  `config.json` enablement) and answers `resolveNativeRoots` through `host.ts`. Keep
+  the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the
+  browser.
+- `builtin-provider.ts` is browser-safe (no `node:*` imports) and owns the
+  `acp-antigravity` coexistence RPC contract, KV dismissal flag, open
+  non-archived thread count query, and notice visibility predicate. Never call
+  `bb.sdk.providers.setEnabled` automatically on startup.
 - `thread-error-status.ts` and `app.tsx` keep a quiet persistent `CircleX`
   sidebar row status on visible failed `antigravity-plus` threads after BB
   clears its unread-error icon. Any future fast-failure notification hooks onto
@@ -48,9 +76,11 @@ resumes, forks, changes accounts, or shuts down.
 | Rule | Enforced by | Level |
 | --- | --- | --- |
 | Auth metadata only and no subprocesses in auth or quota modules | Release gate and auth tests | Static and behavioral |
-| Argument-vector subprocesses and sanitized probes | Release gate and host tests | Static and behavioral |
+| Browser-reachable `app.tsx` modules stay free of `node:*` and `/host`; startup never calls `providers.setEnabled` or duplicates RPC methods | Release gate and coexistence tests | Static and runtime |
+| Argument-vector subprocesses, sanitized probes, and newline-only framing (no `node:readline`) | Release gate and host/proxy tests | Static and behavioral |
+| Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
-| Canonical presentation and host RPC schemas | TypeScript and SDK test fixtures | Type and protocol |
+| Canonical presentation, host RPC schemas, and no `as any` in `dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 
@@ -60,9 +90,10 @@ resumes, forks, changes accounts, or shuts down.
 | --- | --- | --- |
 | Resume, fork, or auth reload | `host.ts`, `acp-proxy.ts`, `profile-bindings.ts` | Proxy and host contracts, security docs |
 | Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests, `docs/FEATURES.md`, `docs/REVIEW.md` |
-| Background tasks, quotas, or compaction | The matching tracker | Tracker tests and outbound order |
+| Background tasks, quotas, transient 5xx retries, or compaction | The matching tracker | Tracker tests and outbound order |
 | Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |
-| Sidebar error status or failure alerts | `thread-error-status.ts`, `app.tsx`, `server.ts` | Error-status tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md` |
+| Sidebar error status, built-in coexistence UI, or failure alerts | `thread-error-status.ts`, `builtin-provider.ts`, `app.tsx`, `server.ts` | Error-status and coexistence tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md`, `SECURITY.md` |
+| Native skill roots or `agy` plugin skills | `server.ts`, `agy-plugins.ts`, `host.ts` | `tests/agy-plugins.test.mjs`, `docs/FEATURES.md`, `SECURITY.md` |
 | Package or marketplace metadata | `package.json`, `docs/marketplace-entry.template.json` | Release gate and overview budget |
 
 ## Verification

@@ -34,9 +34,12 @@
  * its own `bb-bridge` server as trusted: the Claude Code provider pre-allows every one of them.
  * bb's shared ACP bridge does not yet, so the proxy applies the same policy: when the session
  * was opened with a `bb-bridge` server, a permission request for one of its tools is answered
- * with agy's allow-once option. Other servers' tools, sessions without bb-bridge, ambiguous
- * server names and requests without an allow-once option still go to BB unchanged.
- * Remove this once bb's ACP bridge pre-allows bb-bridge tools itself.
+ * with agy's allow-once option. agy 1.5.26 may instead load those tools lazily and ask for
+ * `call_mcp_tool` with `ServerName`/`ToolName` in `rawInput`. That form counts only when
+ * `ServerName` is exactly `bb-bridge` and `args`, if present, names the same server and tool;
+ * the title is never read. Other servers' tools, sessions without bb-bridge, ambiguous server
+ * names and requests without an allow-once option still go to BB unchanged.
+ * Remove this once bb's ACP bridge also approves lazy `call_mcp_tool` requests for bb-bridge.
  *
  * Design notes:
  * - The host artifact doubles as the proxy executable: host.ts rewrites the agy launch
@@ -63,9 +66,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { createInterface } from "node:readline";
 import { z } from "zod";
-import { atomicWriteFile, BoundedMap, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { atomicWriteFile, BoundedMap, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 
@@ -85,10 +87,26 @@ const ACP_SESSION_BUSY_ERROR_CODE = -32003;
 /** The MCP server bb's ACP bridge serves BB's own tools from; agy names them `mcp_<server>_<tool>`. */
 const BB_BRIDGE_MCP_SERVER = "bb-bridge";
 const BB_BRIDGE_TOOL_PREFIX = `mcp_${BB_BRIDGE_MCP_SERVER}_`;
+const LAZY_MCP_TOOL = "call_mcp_tool";
 
 function serverNames(mcpServers: unknown): string[] {
   if (!Array.isArray(mcpServers)) return [];
   return mcpServers.flatMap(server => (server && typeof server.name === "string" ? [server.name] : []));
+}
+
+function isPlainObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function targetsBbBridge(toolCall: unknown): boolean {
+  if (!isPlainObject(toolCall) || typeof toolCall.name !== "string") return false;
+  if (toolCall.name.startsWith(BB_BRIDGE_TOOL_PREFIX)) return toolCall.name.length > BB_BRIDGE_TOOL_PREFIX.length;
+  if (toolCall.name !== LAZY_MCP_TOOL) return false;
+  const { rawInput, args } = toolCall;
+  if (!isPlainObject(rawInput) || rawInput.ServerName !== BB_BRIDGE_MCP_SERVER) return false;
+  if (typeof rawInput.ToolName !== "string" || rawInput.ToolName.trim() === "") return false;
+  return args === undefined ||
+    (isPlainObject(args) && args.ServerName === rawInput.ServerName && args.ToolName === rawInput.ToolName);
 }
 
 /**
@@ -97,8 +115,7 @@ function serverNames(mcpServers: unknown): string[] {
  */
 function bbBridgeAllowOptionId(message: Json, mcpServers: unknown): string | undefined {
   const params = message.params;
-  const name = params?.toolCall?.name;
-  if (typeof name !== "string" || !name.startsWith(BB_BRIDGE_TOOL_PREFIX) || name.length === BB_BRIDGE_TOOL_PREFIX.length) return undefined;
+  if (!targetsBbBridge(params?.toolCall)) return undefined;
   const names = serverNames(mcpServers);
   const exactMatches = names.filter(server => server === BB_BRIDGE_MCP_SERVER).length;
   if (exactMatches !== 1) return undefined;
@@ -696,10 +713,19 @@ export function withSystemPrompt(meta: unknown, instructions: string): Json {
   return { ...base, antigravity: { ...antigravity, systemPrompt: { ...antigravity.systemPrompt, append: instructions } } };
 }
 
+function readSystemPromptAppend(meta: unknown): string | undefined {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const antigravity = (meta as Json).antigravity;
+  if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return undefined;
+  const append = antigravity.systemPrompt?.append;
+  return typeof append === "string" && append.trim().length > 0 ? append : undefined;
+}
+
 const isRequest = (m: Json) => typeof m.method === "string" && m.id !== undefined && m.id !== null;
 const isResponse = (m: Json) => m.method === undefined && m.id !== undefined && ("result" in m || "error" in m);
 
 interface SessionContext { cwd: unknown; mcpServers: unknown }
+interface NewSessionContext extends SessionContext { instructions?: string }
 
 function rejectOptionIds(options: unknown): Set<string> {
   const ids = new Set<string>();
@@ -725,7 +751,7 @@ export interface AgyAcpProxyOptions {
 
 export class AgyAcpProxy {
   private readonly sessions = new Map<string, SessionContext>();
-  private readonly newSessionRequests = new Map<unknown, SessionContext>();
+  private readonly newSessionRequests = new Map<unknown, NewSessionContext>();
   private readonly initializeRequests = new Set<unknown>();
   private readonly restoreRequests = new Set<unknown>();
   private readonly cancelledSessions = new Set<string>();
@@ -786,12 +812,30 @@ export class AgyAcpProxy {
             }));
             return;
           }
-          this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
+          this.newSessionRequests.set(message.id, {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            instructions: readSystemPromptAppend(params._meta),
+          });
           break;
-        case "session/fork":
+        case "session/fork": {
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
-          this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
+          const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          const explicit = readSystemPromptAppend(params._meta);
+          const fresh = this.takeLaunchInstructions();
+          const instructions = explicit ?? fresh ?? (sourceId ? this.options.store.get(sourceId) : undefined);
+          this.newSessionRequests.set(message.id, {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            instructions,
+          });
+          if (explicit === undefined && instructions !== undefined) {
+            return this.options.toAgent(
+              JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } }),
+            );
+          }
           break;
+        }
         case "session/close":
           if (typeof params.sessionId === "string") this.clearSession(params.sessionId);
           break;
@@ -911,7 +955,10 @@ export class AgyAcpProxy {
       if (context) {
         this.newSessionRequests.delete(message.id);
         const sessionId = message.result?.sessionId;
-        if (typeof sessionId === "string") this.sessions.set(sessionId, context);
+        if (typeof sessionId === "string") {
+          this.sessions.set(sessionId, { cwd: context.cwd, mcpServers: context.mcpServers });
+          if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
+        }
       }
     }
     this.options.toClient(line);
@@ -1328,8 +1375,8 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toClient,
     log,
   });
-  createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => handlers.onClientLine(line));
-  createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
+  readNewlineLines(process.stdin, line => handlers.onClientLine(line));
+  readNewlineLines(child.stdout, line => {
     if (!answered) {
       answered = true;
       releaseStderr();

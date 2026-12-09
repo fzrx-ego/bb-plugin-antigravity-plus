@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export function defaultPluginDataDir(): string {
   return process.env.BB_ANTIGRAVITY_TASK_STATE_DIR?.trim() ||
@@ -76,6 +77,49 @@ export function sanitizeSubprocessEnv(env: Record<string, string | undefined> = 
     Object.entries(env).filter((entry): entry is [string, string] =>
       entry[0] !== "ELECTRON_RUN_AS_NODE" && typeof entry[1] === "string"),
   );
+}
+
+/**
+ * Splits a readable stream strictly on `\n` (stripping optional trailing `\r`) so JSON-RPC
+ * lines containing Unicode U+2028 or U+2029 separators stay intact.
+ */
+export function readNewlineLines(
+  input: NodeJS.ReadableStream,
+  onLine: (line: string) => void,
+): () => void {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  const emit = (raw: string) => {
+    onLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+  };
+  const drainComplete = () => {
+    let end = pending.indexOf("\n");
+    while (end !== -1) {
+      const line = pending.slice(0, end);
+      pending = pending.slice(end + 1);
+      emit(line);
+      end = pending.indexOf("\n");
+    }
+  };
+  const onData = (chunk: Buffer | string) => {
+    pending += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    drainComplete();
+  };
+  const onEnd = () => {
+    pending += decoder.end();
+    drainComplete();
+    if (pending.length > 0) {
+      const tail = pending;
+      pending = "";
+      emit(tail);
+    }
+  };
+  input.on("data", onData);
+  input.on("end", onEnd);
+  return () => {
+    input.off("data", onData);
+    input.off("end", onEnd);
+  };
 }
 
 export class BoundedMap<K, V> extends Map<K, V> {

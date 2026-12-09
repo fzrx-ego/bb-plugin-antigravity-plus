@@ -538,3 +538,144 @@ test('findEmptyLocalImageError validates 0-byte localImage files across platform
     message: 'Attached image "empty.PNG" is empty (0 bytes) on disk, so Antigravity cannot read it. Re-attach the image or send a fresh copy.',
   });
 });
+
+test('thread/resume reply rewritten to STATE_ERROR by profileBindings preserves releasedThreads baseline for retry', posix, t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const cwd = process.argv[1];
+const dataDir = process.argv[2];
+const appDataDir = join(process.env.HOME, '.gemini', 'antigravity-cli');
+const authStateFile = join(appDataDir, 'cache', 'acp-auth-state.json');
+const bindingsFile = join(dataDir, 'profile-bindings.json');
+const pendingFile = join(dataDir, 'acp-proxy', 'instructions', 'pending', 'thr-order.json');
+
+mkdirSync(join(appDataDir, 'cache'), { recursive: true });
+writeFileSync(authStateFile, JSON.stringify({ state: 'v1' }));
+
+const out = [];
+const origWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = chunk => {
+  for (const line of String(chunk).split(/\\r?\\n/)) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch {}
+  }
+  return true;
+};
+
+bridge.start({ dataDir });
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = () => {};
+
+const baseOptions = {
+  permissionMode: 'accept-edits',
+  permissionScope: 'workspace',
+  approvalReviewer: 'user',
+  permissionEscalation: 'ask',
+  providerOptions: {
+    acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+  },
+};
+
+// 1. Start and stop thr-order so sessionInstructions captures its initial auth baseline in releasedThreads.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 1, method: 'thread/start',
+  params: { threadId: 'thr-order', cwd, instructionMode: 'append', options: baseOptions },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { providerThreadId: 'sess-order' } }) + '\\n');
+assert.equal(existsSync(bindingsFile), true, 'thread/start must persist initial profile binding');
+const savedBindings = readFileSync(bindingsFile, 'utf8');
+
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 2, method: 'thread/stop',
+  params: { threadId: 'thr-order' },
+}));
+
+// 2. Advance the auth state file so the resumed worker requires restore guard against releasedThreads.
+writeFileSync(authStateFile, JSON.stringify({ state: 'v2-refreshed-longer-stamp' }));
+
+// 3. First thread/resume stages requireRestore: true, then profile-bindings.json fails before the reply arrives.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 3, method: 'thread/resume',
+  params: { threadId: 'thr-order', providerThreadId: 'sess-order', cwd, instructionMode: 'append', options: baseOptions },
+}));
+assert.equal(JSON.parse(readFileSync(pendingFile, 'utf8')).requireRestore, true, 'first resume must stage requireRestore');
+
+writeFileSync(bindingsFile, '{corrupt-json');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 3, result: { providerThreadId: 'sess-order' } }) + '\\n');
+const failedReply = out.find(m => m.id === 3);
+assert.ok(failedReply?.error, 'corrupt profile-bindings.json must rewrite resume reply into STATE_ERROR');
+
+// 4. Repair profile-bindings.json and retry thread/resume: releasedThreads must still trigger requireRestore: true.
+writeFileSync(bindingsFile, savedBindings);
+writeFileSync(pendingFile, JSON.stringify({ version: 1 }));
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 4, method: 'thread/resume',
+  params: { threadId: 'thr-order', providerThreadId: 'sess-order', cwd, instructionMode: 'append', options: baseOptions },
+}));
+assert.equal(existsSync(pendingFile), true, 'retry resume must still write pending launch state');
+assert.equal(
+  JSON.parse(readFileSync(pendingFile, 'utf8')).requireRestore,
+  true,
+  'retry after STATE_ERROR must preserve releasedThreads baseline and stage requireRestore: true',
+);
+
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, root, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
+});
+
+test('lazy call_mcp_tool updates with kind execute emit native BB tool deltas through the ACP bridge', posix, async t => {
+  const { root, env } = setupFakeAgy(t, recorder);
+  const base = sessionParams(root, 'lazy-mcp-card');
+  const seenDeltas = [];
+  await withHost({ ...env, AGY_TEST_LAZY_MCP: '1' }, async ({ call, waitFor }) => {
+    const started = await call('thread/start', base);
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    const turn = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789cd',
+      input: [{ type: 'text', text: 'Call ping_demo' }],
+    });
+    assert.ok(turn.result, JSON.stringify(turn));
+
+    await waitFor(message => {
+      if (message.method === 'thread/delta' && Array.isArray(message.params?.deltas)) {
+        seenDeltas.push(...message.params.deltas);
+      }
+      return message.params?.deltas?.some(delta => delta.kind === 'turn.boundary');
+    });
+
+    const opened = seenDeltas.find(delta => delta.kind === 'item.open' && delta.key?.providerItemId === 'call_lazy_mcp_1');
+    const closed = seenDeltas.find(delta => delta.kind === 'item.close' && delta.key?.providerItemId === 'call_lazy_mcp_1');
+    assert.ok(opened, `expected item.open delta, saw: ${JSON.stringify(seenDeltas)}`);
+    assert.ok(closed, `expected item.close delta, saw: ${JSON.stringify(seenDeltas)}`);
+    assert.deepEqual(opened.item, {
+      type: 'tool',
+      server: 'demo-srv',
+      tool: 'ping_demo',
+      args: { msg: 'hello' },
+    });
+    assert.equal(opened.presentation?.icon?.glyph, 'Toolbox');
+    assert.equal(opened.presentation?.title, 'demo-srv / ping_demo');
+    assert.deepEqual(closed.item, opened.item);
+    assert.equal(closed.status, 'completed');
+    assert.equal(closed.resultText, '{"pong":"hello"}');
+  });
+});

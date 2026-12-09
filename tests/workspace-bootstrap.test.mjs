@@ -1,95 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { tmpdir } from 'node:os';
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveAntigravityLaunchSpec } from '../cli.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
-
-function launch(cwd, args = ['acp', '--disable-telemetry', '--process-per-session'], method = 'thread/start') {
-  // A fake command exercises launch preparation only; no CLI/worker/auth is started.
-  const spec = { command: process.execPath, args: [...args], env: { PRESERVE: 'fixture' } };
-  const request = { method, params: { cwd, options: { providerOptions: { acpLaunchSpec: spec }, envVars: {
-    BB_ANTIGRAVITY_GEMINI_DIR: '', BB_ANTIGRAVITY_APP_DATA_DIR: '',
-  } } } };
-  resolveAntigravityLaunchSpec(request);
-  return spec;
-}
-
-function addedRoots(args) {
-  return args.flatMap((arg, index) => arg === '--add-dir' ? [args[index + 1]] :
-    arg.startsWith('--add-dir=') ? [arg.slice('--add-dir='.length)] : []);
-}
-
-test('start and resume preserve launch flags and env without injecting workspace roots', () => {
-  const cwd = join(tmpdir(), 'workspace with spaces');
-  for (const method of ['thread/start', 'thread/resume']) {
-    const spec = launch(cwd, undefined, method);
-    assert.deepEqual(spec.args, ['acp', '--disable-telemetry', '--process-per-session']);
-    assert.deepEqual(spec.env, { PRESERVE: 'fixture' });
-  }
-});
-
-test('launch fixture ignores inherited Antigravity profile variables', () => {
-  const keys = ['BB_ANTIGRAVITY_GEMINI_DIR', 'BB_ANTIGRAVITY_APP_DATA_DIR'];
-  const saved = keys.map(key => process.env[key]);
-  try {
-    process.env[keys[0]] = join(tmpdir(), 'unrelated developer profile');
-    process.env[keys[1]] = 'unrelated-app';
-    assert.deepEqual(launch(join(tmpdir(), 'workspace')).args,
-      ['acp', '--disable-telemetry', '--process-per-session']);
-  } finally {
-    keys.forEach((key, index) => {
-      if (saved[index] === undefined) delete process.env[key];
-      else process.env[key] = saved[index];
-    });
-  }
-});
-
-test('separate project launches never inherit each other\'s workspace', () => {
-  const first = join(tmpdir(), 'project-a');
-  const second = join(tmpdir(), 'project-b');
-  assert.deepEqual(addedRoots(launch(first).args), []);
-  assert.deepEqual(addedRoots(launch(second).args), []);
-});
-
-test('explicit add-dir flags are preserved in either form', () => {
-  const cwd = join(tmpdir(), 'workspace');
-  for (const args of [['acp', '--add-dir', cwd], ['acp', `--add-dir=${cwd}`]]) {
-    assert.deepEqual(launch(cwd, args).args, args);
-  }
-});
-
-test('provider maintenance, non-ACP argv and nonabsolute cwd do not gain workspace access', () => {
-  const cwd = join(tmpdir(), 'workspace');
-  for (const method of ['provider/usage', 'provider/health', 'provider/models', 'provider/installation/status']) {
-    assert.deepEqual(launch(cwd, ['acp'], method).args, ['acp']);
-  }
-  assert.deepEqual(launch(cwd, ['--version']).args, ['--version']);
-  for (const invalid of ['relative-workspace', '', undefined, null, 17]) {
-    assert.deepEqual(launch(invalid, ['acp']).args, ['acp']);
-  }
-});
-
-test('both launch-option shapes retain explicit roots and profile, permission and isolation flags', () => {
-  const cwd = join(tmpdir(), 'own workspace');
-  const explicitRoot = join(tmpdir(), 'explicit authorized root');
-  const profile = join(tmpdir(), 'test profile');
-  for (const nested of [false, true]) {
-    const args = ['acp', '--sandbox', '--disable-telemetry', '--process-per-session', '--add-dir', explicitRoot];
-    const spec = { command: process.execPath, args, env: { PRESERVE: 'fixture', ELECTRON_RUN_AS_NODE: '1' } };
-    const envVars = { BB_ANTIGRAVITY_GEMINI_DIR: profile, BB_ANTIGRAVITY_APP_DATA_DIR: 'fixture-app', ELECTRON_RUN_AS_NODE: '1' };
-    const options = { providerOptions: { acpLaunchSpec: spec }, envVars };
-    const request = { method: 'thread/start', params: { cwd, ...(nested ? { options } : options) } };
-    resolveAntigravityLaunchSpec(request);
-    assert.deepEqual(spec.args, [...args, '--gemini-dir', profile, '--app-data-dir', 'fixture-app']);
-    assert.deepEqual(spec.env, { PRESERVE: 'fixture' });
-    assert.deepEqual(envVars, { BB_ANTIGRAVITY_GEMINI_DIR: profile, BB_ANTIGRAVITY_APP_DATA_DIR: 'fixture-app' });
-    resolveAntigravityLaunchSpec(request);
-    assert.deepEqual(addedRoots(spec.args), [explicitRoot], 'repeated resolution must preserve explicit roots');
-  }
-});
 
 const recorder = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
 

@@ -189,6 +189,75 @@ test('skips disabled buckets and treats omitted remaining_fraction on active buc
   ]);
 });
 
+test('normalizes epoch and pre-epoch reset timestamps on unused quota buckets to null', () => {
+  const json = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              {
+                id: '3p-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                remaining_fraction: 1,
+                reset_time: '1970-01-01T00:00:00Z',
+              },
+              {
+                id: '3p-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 1,
+                reset_time: '1969-12-31T23:59:59Z',
+              },
+            ],
+          },
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                id: 'gemini-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                remaining_fraction: 0.9,
+                reset_time: '2026-11-05T15:30:15Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const parsed = providerUsageResultSchema.parse(normalizeAntigravityUsageOutput(json));
+  assert.equal(parsed.usage.status, 'ok');
+  assert.deepEqual(parsed.usage.windows, [
+    {
+      label: 'Claude/GPT 5h',
+      usedPercent: 0,
+      resetsAt: null,
+      kind: 'custom',
+      model: null,
+    },
+    {
+      label: 'Claude/GPT 7d',
+      usedPercent: 0,
+      resetsAt: null,
+      kind: 'custom',
+      model: null,
+    },
+    {
+      label: 'Gemini 5h',
+      usedPercent: 10,
+      resetsAt: '2026-11-05T15:30:15.000Z',
+      kind: 'custom',
+      model: null,
+    },
+  ]);
+});
+
 test('handles missing executable, unauthenticated, expired, and malformed usage responses', async () => {
   const notInstalled = await readAntigravityProviderUsage({
     resolveCommand: () => null,
@@ -230,6 +299,49 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   const malformed = normalizeAntigravityUsageOutput('not json');
   assert.equal(malformed.supported, true);
   assert.equal(malformed.usage.status, 'error');
+});
+
+test('reports regional eligibility failures from agy -p /usage explicitly', async () => {
+  const eligibilityMessage =
+    'Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+
+  const thrown = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      throw Object.assign(new Error('Command failed'), {
+        stdout: JSON.stringify({ conversation_id: '', status: 'ERROR', response: '', error: eligibilityMessage }),
+        stderr: `Error: ${eligibilityMessage}\n`,
+      });
+    },
+  });
+  const parsedThrown = providerUsageResultSchema.parse(thrown);
+  assert.equal(parsedThrown.usage.status, 'error');
+  assert.match(parsedThrown.usage.message, /ineligible in this region/i);
+  assert.match(parsedThrown.usage.message, /ACP threads may still work/i);
+
+  const zeroExitJson = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => ({
+      stdout: JSON.stringify({ status: 'ERROR', error: eligibilityMessage }),
+      stderr: '',
+    }),
+  });
+  assert.deepEqual(zeroExitJson, thrown);
+
+  const plainText = normalizeAntigravityUsageOutput(
+    'Your current account is not eligible for Antigravity, because it is not currently available in your location.',
+  );
+  assert.equal(plainText.usage.status, 'error');
+  assert.match(plainText.usage.message, /ineligible in this region/i);
+
+  const genericFailure = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      throw Object.assign(new Error('network reset'), { stdout: '', stderr: 'connection reset by peer' });
+    },
+  });
+  assert.equal(genericFailure.usage.status, 'error');
+  assert.equal(genericFailure.usage.message, 'Antigravity CLI usage could not be collected.');
 });
 
 test('recognizes authentication failures in usage output', () => {

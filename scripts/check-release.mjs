@@ -65,12 +65,14 @@ if (failures.length) {
 
 const { default: plugin } = await import("../server.ts");
 
-// 1. Runtime inspection of server.ts settings + provider registration + CLI + env contribution
+// 1. Runtime inspection of server.ts settings + provider registration + CLI + env contribution + RPC contracts
 let definedSettings = {};
 let registeredProvider = null;
 let contributedEnvProviderId = null;
 let contributedEnvResolver = null;
 let registeredCli = null;
+const registeredRpcMethods = new Set();
+let startupCalledSetEnabled = false;
 await plugin({
   settings: {
     define(descriptors) {
@@ -93,7 +95,40 @@ await plugin({
       registeredCli = registration;
     },
   },
+  rpc: {
+    register(contract, handlers) {
+      for (const name of Object.keys(handlers)) {
+        if (!(name in contract)) fail(`server.ts registered RPC handler "${name}" missing from its contract`);
+        if (registeredRpcMethods.has(name)) fail(`server.ts registered duplicate RPC method "${name}"`);
+        registeredRpcMethods.add(name);
+      }
+    },
+    experimental_invalidate() {},
+  },
+  events: {
+    on() {},
+  },
+  sdk: {
+    providers: {
+      async catalog() {
+        return [];
+      },
+      async setEnabled() {
+        startupCalledSetEnabled = true;
+        return [];
+      },
+    },
+  },
 });
+
+if (startupCalledSetEnabled) {
+  fail("server.ts must never call bb.sdk.providers.setEnabled during startup");
+}
+for (const method of ["getBuiltinProviderStatus", "setBuiltinProviderEnabled", "dismissBuiltinProviderNotice"]) {
+  if (!registeredRpcMethods.has(method)) {
+    fail(`server.ts did not register coexistence RPC method "${method}"`);
+  }
+}
 
 if (!registeredProvider) {
   fail("server.ts did not register a provider");
@@ -183,6 +218,54 @@ if (
 }
 if (!license.includes(pkg.author)) {
   fail(`LICENSE does not include package.json author "${pkg.author}"`);
+}
+
+function parseSemverParts(raw) {
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(String(raw ?? "").trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+}
+
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+function satisfiesRange(version, range) {
+  const actual = parseSemverParts(version);
+  if (!actual || typeof range !== "string" || !range.trim()) return false;
+  const parts = range.trim().split(/\s+/);
+  for (const part of parts) {
+    const match = /^(>=|<=|>|<|=)?(\d+(?:\.\d+){0,2})$/.exec(part);
+    if (!match) return false;
+    const op = match[1] ?? "=";
+    const bound = parseSemverParts(match[2]);
+    if (!bound) return false;
+    const cmp = compareSemver(actual, bound);
+    if (op === ">=" && cmp < 0) return false;
+    if (op === "<=" && cmp > 0) return false;
+    if (op === ">" && cmp <= 0) return false;
+    if (op === "<" && cmp >= 0) return false;
+    if (op === "=" && cmp !== 0) return false;
+  }
+  return true;
+}
+
+const pinnedSdk = pkg.dependencies?.["@get-bb/plugin-sdk"];
+const sdkEngineRange = pkg.engines?.bbPluginSdk;
+if (typeof pinnedSdk !== "string" || !/^\d+\.\d+\.\d+$/.test(pinnedSdk)) {
+  fail(`package.json dependencies["@get-bb/plugin-sdk"] must be an exact X.Y.Z pin (got "${pinnedSdk}")`);
+} else if (!satisfiesRange(pinnedSdk, sdkEngineRange)) {
+  fail(`Pinned @get-bb/plugin-sdk (${pinnedSdk}) does not satisfy engines.bbPluginSdk ("${sdkEngineRange}")`);
+}
+const installedSdkPkgPath = join(ROOT, "node_modules", "@get-bb", "plugin-sdk", "package.json");
+if (typeof pinnedSdk === "string" && existsSync(installedSdkPkgPath)) {
+  const installedSdk = JSON.parse(readFileSync(installedSdkPkgPath, "utf8")).version;
+  if (installedSdk !== pinnedSdk) {
+    fail(`Installed @get-bb/plugin-sdk (${installedSdk}) !== package.json pin (${pinnedSdk}); run npm install`);
+  }
 }
 
 const iconHash = createHash("sha256").update(readFileSync(join(ROOT, "assets/icon.svg"))).digest("hex").slice(0, 8);
@@ -435,6 +518,11 @@ for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name)))
     new RegExp(`\\b${escaped}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(source),
   );
   if (shell || shellCommand || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
+  const readlineImport =
+    /(?:\bfrom|\bimport)\s*["'](?:node:)?readline(?:\/promises)?["']|\b(?:import|require)\s*\(\s*["'](?:node:)?readline(?:\/promises)?["']\s*\)/.test(source);
+  if (readlineImport) {
+    fail(`${file} imports node:readline (splits JSON-RPC lines on U+2028/U+2029); use readNewlineLines from runtime-primitives.ts`);
+  }
 }
 
 // 7. Package tarball hygiene
@@ -480,6 +568,32 @@ for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts"]) {
   const forbidden = srcNoComments.match(FORBIDDEN_AUTH_IMPORT_RE) ?? srcNoComments.match(FORBIDDEN_AUTH_CALL_RE);
   if (forbidden) {
     fail(`${authMod} violates zero-credential/no-subprocess boundary (matched "${forbidden[0]}")`);
+  }
+}
+// Type-safety boundary fitness check (AGENTS.md): keep SDK-typed dialect, coexistence, and
+// transcript tracker modules free of unchecked `as any` casts.
+for (const typedMod of ["dialect.ts", "builtin-provider.ts", "auto-compaction.ts"]) {
+  if (/\bas\s+any\b/.test(stripComments(readUtf8(typedMod)))) {
+    fail(`${typedMod} contains unchecked "as any" cast; use SDK types or boundary validation`);
+  }
+}
+// Browser bundle boundary fitness check: modules reachable from app.tsx must not import
+// Node built-ins or host-only SDK entrypoints, and built dist/app.js must tree-shake server code.
+const appModules = collectRuntimeModules(["app.tsx"]);
+const FORBIDDEN_APP_IMPORT_RE =
+  /from\s+["'](?:node:[^"']+|@get-bb\/plugin-sdk\/host(?:\/[^"']+)?)["']/;
+for (const mod of appModules) {
+  const srcNoComments = stripComments(readUtf8(mod));
+  const forbidden = srcNoComments.match(FORBIDDEN_APP_IMPORT_RE);
+  if (forbidden) {
+    fail(`Browser-reachable module ${mod} violates browser boundary (matched ${forbidden[0]})`);
+  }
+}
+const builtAppPath = join(ROOT, "dist/app.js");
+if (existsSync(builtAppPath)) {
+  const builtApp = readFileSync(builtAppPath, "utf8");
+  if (builtApp.includes("node:") || builtApp.includes("registerBuiltinProviderCoexistence")) {
+    fail("Built dist/app.js leaked Node built-in references or server-only coexistence registration");
   }
 }
 // Host RPC contract fitness check: every method declared in hostContract must be implemented by host.ts.

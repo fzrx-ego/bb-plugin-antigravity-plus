@@ -1,21 +1,27 @@
-BB's built-in ACP setup gives you basic Antigravity chat without quota meters, thread forking, `/compact`, native `/swarm` visibility, or reload-safe instructions. Antigravity Provider + runs on your existing `agy` subscription and login (no extra API keys) and turns it into a full native BB provider.
+BB's built-in Antigravity ACP covers basic chat, `/compact`, and `low` through `xhigh` reasoning, then leaves gaps in daily BB work. You fly blind without quota meters or token counts, and turns stop on quota limits or 5xx errors instead of retrying. Instructions go stale after reloads. Auto, `/plan`, live checklists, question cards, and forking are missing. Running `/swarm` prints a dead `alt+s` hint.
 
-## What you get
+Antigravity Provider + closes those gaps on your existing `agy` login, with no extra API keys. It installs side by side under `antigravity-plus` without touching existing threads, lets you hide built-in Antigravity in Plugin Settings, and never reads your credentials or keychain.
 
-- **Quota tracking and retries.** Shows 5-hour quotas above 7-day quotas in BB's Usage dashboard. A turn that hits quota fails as a rate limit so BB's Provider Retry continues it after the reported reset when within `maximumWait`.
-- **Reload-safe instructions and account switching.** Refreshes BB instructions and skills natively on resume and fork. Automatically detects `agy acp --login` account switches via non-secret auth metadata to reload active workers and quotas on the next turn without losing history (`bb antigravity-plus reload-auth` stays available manually).
-- **Native workflow controls.** Use BB's **Auto** permission mode (`agy 1.5.4+`), `/plan` composer action, native `ask_question` cards (`agy 1.5.18+`), prompt-free BB `bb-bridge` tools, per-model reasoning levels, tip forking, and manual plus automatic `/compact` cards (`agy 1.5.14+`).
-- **Live `/swarm` board.** Opens a **Swarm** side-panel tab and composer status pill to inspect the plan, worker roster, and posts on local and remote hosts.
-- **Readable cards and CLI management.** Adds plain-English command summaries, **Outside of sandbox** badges, optional sandbox-only auto-approval, live background task banners across restarts, personal and workspace skills, and built-in **Install** / **Update** (`agy update`) and sign-in checks (`agy acp --login`).
+## Stop flying blind
 
-## Permissions and safety
+- **See 5h and 7d quotas.** Track `Gemini` and `Claude/GPT` windows and reset times in Usage.
+- **Track token and cache usage.** Feed per-step input, prompt-cache, and output tokens to BB's context ring.
+- **Recover from quota limits and 5xx outages.** Provider Retry resumes turns after resets or server errors automatically.
 
-**Accept edits** applies workspace edits and asks about other requests by default (configurable in plugin settings). **Auto** lets Antigravity review tool calls and escalate edge cases to you; if unavailable, BB warns once and falls back to Accept edits. **Full access** auto-approves every request. `/plan` overrides Auto as behavioral guidance, not enforced read-only access. New threads inherit your CLI sandbox settings unless you enable the plugin sandbox toggle. See the [Antigravity sandbox docs](https://antigravity.google/docs/sandbox/?tab=cli).
+## Use BB's native workflow
 
-## Requirements
+- **Work in Auto, `/plan`, and `max` reasoning.** Unlock native approvals, planning, and `ask_question` cards.
+- **Follow progress in a live checklist.** Turn `update_steps` into BB's collapsible checklist and readable plan cards.
+- **Watch `/swarm` live.** Inspect the plan, roster, and board posts in a **Swarm** tab and composer pill.
 
-Requires BB 0.50+, Node.js 22+, Antigravity CLI 1.5.0+ (`1.5.4+` Auto, `1.5.14+` `/compact`, `1.5.18+` `ask_question`) installed and signed in on the target host, and a Google Antigravity account (your quota and billing terms apply). Verified on macOS, Linux, and Windows.
+## Keep threads, commands, and accounts intact
 
-## Limits
+- **Fork, compact, and switch accounts.** Tip-fork threads, verify `/compact`, show auto-compaction cards, refresh instructions on resume and fork, and reload workers on `agy acp --login` (or `bb antigravity-plus reload-auth`).
+- **Trust what commands are doing.** Show command summaries, **Outside of sandbox** badges, sandbox-only approval, background banners, and flat completed turns.
+- **Manage `agy` inside BB.** Check sign-in without spending tokens, install or run `agy update`, and load enabled `agy` plugin skills in `/`.
 
-Installs side by side under `antigravity-plus` without touching existing threads. Forking works at the latest message only. Mid-thread rewind, message editing, service tiers, and native archive or rename sync are unavailable.
+## Permissions, requirements, and limits
+
+**Accept edits** asks on non-edit requests, **Auto** escalates edge cases, **Full access** approves all requests, and `/plan` is guidance only. New threads inherit your [Antigravity CLI sandbox](https://antigravity.google/docs/sandbox/?tab=cli) unless toggled on.
+
+Requires BB 0.50+, Node.js 22+, and signed-in `agy` 1.5.0+ on macOS, Linux, or Windows (`1.5.4+` for Auto, `1.5.14+` for `/compact`, `1.5.18+` for `ask_question`, `1.5.23+` for native `session/fork`). Forks at the latest message only. Mid-thread rewind, message editing, service tiers, and archive or rename sync are unavailable.

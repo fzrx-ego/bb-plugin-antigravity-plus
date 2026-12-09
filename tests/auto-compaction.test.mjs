@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { threadDeltaSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createAutoCompactionTracker } from "../auto-compaction.ts";
 
 const VALID_UUID = "9a6a33d2-0afa-4caa-9e67-30de71f632d5";
@@ -276,4 +277,199 @@ test("handles malformed UUIDs, partial lines, oversized bursts, and failed manua
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("keeps pre-summary contextWindow deltas ahead of injected auto-compaction deltas", t => {
+  const root = mkdtempSync(join(tmpdir(), "agp-autocompact-order-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = makeTranscriptDir(root);
+  writeFileSync(transcript, "");
+
+  const tracker = createAutoCompactionTracker({ resolveTranscriptPath: () => transcript });
+  t.after(() => tracker.dispose());
+  const send = (...deltas) => JSON.parse(tracker.processStdoutLine(deltaLine("thr_order", deltas))).params.deltas;
+
+  tracker.handleInboundRequest({ method: "thread/start", params: { threadId: "thr_order" } });
+  tracker.processStdoutLine(identityNotificationLine("thr_order", VALID_UUID));
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 70, type: "CHECKPOINT", status: "DONE", input_tokens: 9900, cache_read_tokens: 508700, output_tokens: 5300 })}\n`,
+  );
+  const preOnly = send({ kind: "contextWindow", used: 523900, size: 1048576, estimated: false });
+  assert.deepEqual(
+    preOnly.map(d => d.kind),
+    ["contextWindow", "item.open", "item.close", "context.compacted"],
+    "pre-summary contextWindow must precede injected compaction deltas",
+  );
+  assert.equal(preOnly[0].used, 523900, "pre-summary usage stays first");
+  assert.equal(preOnly[1].presentation.detail, "519k tokens -> 5.3k summary", "pre-summary usage does not masquerade as post-compaction usage");
+
+  const nextPost = send({ kind: "contextWindow", used: 42300, size: 1048576, estimated: false });
+  assert.deepEqual(
+    nextPost.map(d => d.kind),
+    ["contextWindow"],
+    "follow-up post-compaction usage does not re-emit the checkpoint",
+  );
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 95, type: "CHECKPOINT", status: "DONE", input_tokens: 5000, cache_read_tokens: 510000, output_tokens: 5500 })}\n`,
+  );
+  const preWithBoundary = send(
+    { kind: "contextWindow", used: 520500, size: 1048576, estimated: false },
+    { kind: "turn.boundary", status: "completed" },
+  );
+  assert.deepEqual(
+    preWithBoundary.map(d => d.kind),
+    ["contextWindow", "item.open", "item.close", "context.compacted", "turn.boundary"],
+    "turn.boundary stays after injected compaction deltas while pre-summary usage stays ahead",
+  );
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 120, type: "CHECKPOINT", status: "DONE", input_tokens: 6000, cache_read_tokens: 510000, output_tokens: 5200 })}\n`,
+  );
+  const preAndPost = send(
+    { kind: "contextWindow", used: 521200, size: 1048576, estimated: false },
+    { kind: "contextWindow", used: 44000, size: 1048576, estimated: false },
+  );
+  assert.deepEqual(
+    preAndPost.map(d => d.kind),
+    ["contextWindow", "item.open", "item.close", "context.compacted", "contextWindow"],
+    "mixed batch splits pre-summary usage ahead and post-compaction usage after compaction",
+  );
+  assert.equal(preAndPost[0].used, 521200, "pre-summary usage stays ahead in mixed batch");
+  assert.equal(preAndPost[4].used, 44000, "post-compaction usage stays after compaction in mixed batch");
+  assert.equal(preAndPost[1].presentation.detail, "516k -> 44.0k tokens", "mixed batch formats post-compaction drop from post usage");
+});
+
+test("emits schema-valid native BB usage deltas from completed PLANNER_RESPONSE lines and resets on session.reset", t => {
+  const root = mkdtempSync(join(tmpdir(), "agp-transcript-usage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = makeTranscriptDir(root);
+  // Historical step before resume must be baselined and not replayed.
+  writeFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 999, cache_read_tokens: 888, output_tokens: 77 })}\n`,
+  );
+
+  const tracker = createAutoCompactionTracker({ resolveTranscriptPath: () => transcript });
+  t.after(() => tracker.dispose());
+  const send = (...deltas) => JSON.parse(tracker.processStdoutLine(deltaLine("thr_usage", deltas))).params.deltas;
+
+  tracker.handleInboundRequest({ method: "thread/resume", params: { threadId: "thr_usage", providerThreadId: VALID_UUID } });
+  const baseline = send({ kind: "contextWindow", used: 5000, size: 1048576, estimated: false });
+  assert.deepEqual(baseline.map(d => d.kind), ["contextWindow"], "historical PLANNER_RESPONSE must not replay on resume");
+
+  // Non-DONE, canceled, error, and zero-token rows must be ignored; explicit cache_read_tokens: 0 is preserved.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "CANCELED", input_tokens: 500, cache_read_tokens: 1000, output_tokens: 50 })}\n` +
+      `${JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "ERROR", input_tokens: 500, cache_read_tokens: 1000, output_tokens: 50 })}\n` +
+      `${JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 0, cache_read_tokens: 0, output_tokens: 0 })}\n` +
+      `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 1200, cache_read_tokens: 0, output_tokens: 300 })}\n`,
+  );
+
+  const first = send(
+    { kind: "contextWindow", used: 1500, size: 1048576, estimated: false },
+    { kind: "turn.boundary", status: "completed" },
+  );
+  assert.deepEqual(first.map(d => d.kind), ["contextWindow", "usage", "turn.boundary"]);
+  const firstUsage = threadDeltaSchema.parse(first[1]);
+  assert.equal(firstUsage.kind, "usage");
+  assert.deepEqual(firstUsage.last, {
+    totalTokens: 1500,
+    inputTokens: 1200,
+    cachedInputTokens: 0,
+    cacheReadInputTokens: 0,
+    outputTokens: 300,
+    reasoningOutputTokens: 0,
+  });
+  assert.deepEqual(firstUsage.total, firstUsage.last);
+  assert.equal(firstUsage.modelContextWindow, 1048576);
+  assert.equal("cacheWriteInputTokens" in firstUsage.last, false);
+  assert.equal("promptCacheTtlMs" in firstUsage, false);
+
+  // Second step with cache reads accumulates cleanly into total.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 400, cache_read_tokens: 10000, output_tokens: 200 })}\n`,
+  );
+  const second = send({ kind: "turn.boundary", status: "completed" });
+  assert.deepEqual(second.map(d => d.kind), ["usage", "turn.boundary"]);
+  const secondUsage = threadDeltaSchema.parse(second[0]);
+  assert.deepEqual(secondUsage.last, {
+    totalTokens: 10600,
+    inputTokens: 400,
+    cachedInputTokens: 10000,
+    cacheReadInputTokens: 10000,
+    outputTokens: 200,
+    reasoningOutputTokens: 0,
+  });
+  assert.deepEqual(secondUsage.total, {
+    totalTokens: 12100,
+    inputTokens: 1600,
+    cachedInputTokens: 10000,
+    cacheReadInputTokens: 10000,
+    outputTokens: 500,
+    reasoningOutputTokens: 0,
+  });
+
+  // Step without cache_read_tokens omits cacheReadInputTokens on last (never infers missing as zero).
+  // session.reset resets cumulative totals before emitting post-reset usage.
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 7, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 500, output_tokens: 100 })}\n`,
+  );
+  const afterReset = send(
+    { kind: "session.reset" },
+    { kind: "turn.boundary", status: "completed" },
+  );
+  assert.deepEqual(afterReset.map(d => d.kind), ["session.reset", "usage", "turn.boundary"]);
+  const resetUsage = threadDeltaSchema.parse(afterReset[1]);
+  assert.deepEqual(resetUsage.last, {
+    totalTokens: 600,
+    inputTokens: 500,
+    cachedInputTokens: 0,
+    outputTokens: 100,
+    reasoningOutputTokens: 0,
+  });
+  assert.equal("cacheReadInputTokens" in resetUsage.last, false, "unreported cache_read_tokens must stay omitted");
+  assert.equal("cacheReadInputTokens" in resetUsage.total, false, "reset total must not carry prior cacheReadInputTokens");
+  assert.deepEqual(resetUsage.total, resetUsage.last);
+});
+
+test("orders pre-checkpoint and post-checkpoint usage deltas around auto-compaction", t => {
+  const root = mkdtempSync(join(tmpdir(), "agp-usage-compact-order-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = makeTranscriptDir(root);
+  writeFileSync(transcript, "");
+
+  const tracker = createAutoCompactionTracker({ resolveTranscriptPath: () => transcript });
+  t.after(() => tracker.dispose());
+  const send = (...deltas) => JSON.parse(tracker.processStdoutLine(deltaLine("thr_uorder", deltas))).params.deltas;
+
+  tracker.handleInboundRequest({ method: "thread/start", params: { threadId: "thr_uorder" } });
+  tracker.processStdoutLine(identityNotificationLine("thr_uorder", VALID_UUID));
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 2000, cache_read_tokens: 510000, output_tokens: 400 })}\n` +
+      `${JSON.stringify({ step_index: 11, type: "CHECKPOINT", status: "DONE", input_tokens: 2000, cache_read_tokens: 512000, output_tokens: 4500 })}\n` +
+      `${JSON.stringify({ step_index: 12, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 1000, cache_read_tokens: 40000, output_tokens: 300 })}\n`,
+  );
+
+  const out = send(
+    { kind: "contextWindow", used: 514000, size: 1048576, estimated: false },
+    { kind: "contextWindow", used: 41300, size: 1048576, estimated: false },
+    { kind: "turn.boundary", status: "completed" },
+  );
+  assert.deepEqual(
+    out.map(d => d.kind),
+    ["contextWindow", "usage", "item.open", "item.close", "context.compacted", "contextWindow", "usage", "turn.boundary"],
+  );
+  assert.equal(threadDeltaSchema.parse(out[1]).last.totalTokens, 512400);
+  assert.equal(threadDeltaSchema.parse(out[6]).last.totalTokens, 41300);
+  assert.equal(threadDeltaSchema.parse(out[6]).total.totalTokens, 553700);
 });

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { existsSync, lstatSync, lutimesSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { atomicWriteFile, BoundedMap, BoundedSet, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { atomicWriteFile, BoundedMap, BoundedSet, readNewlineLines, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-runtime-'));
@@ -94,4 +96,41 @@ test('subprocess environment drops the Electron flag and nonstrings from a copy'
   const env = { ELECTRON_RUN_AS_NODE: '1', PATH: '/bin', EMPTY: '', MISSING: undefined, NUMBER: 1 };
   assert.deepEqual(sanitizeSubprocessEnv(env), { PATH: '/bin', EMPTY: '' });
   assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
+});
+
+test('readNewlineLines splits strictly on LF/CRLF, preserves U+2028/U+2029 across split UTF-8 chunks, flushes tail, and detaches on dispose', async () => {
+  const stream = new PassThrough();
+  const seen = [];
+  const dispose = readNewlineLines(stream, line => seen.push(line));
+  const ended = once(stream, 'end');
+  const sepBytes = Buffer.from('a\u2028b\u2029c\r\n', 'utf8');
+  stream.write(sepBytes.subarray(0, 3));
+  stream.write(sepBytes.subarray(3, 7));
+  stream.write(sepBytes.subarray(7));
+  stream.write(Buffer.from('second\r'));
+  stream.write(Buffer.from('\ntail-without-newline'));
+  stream.end();
+  await ended;
+  assert.deepEqual(seen, ['a\u2028b\u2029c', 'second', 'tail-without-newline']);
+  dispose();
+
+  const detached = new PassThrough();
+  const afterDispose = [];
+  const stop = readNewlineLines(detached, line => afterDispose.push(line));
+  const detachedEnded = once(detached, 'end');
+  detached.write('before\n');
+  stop();
+  detached.write('after\n');
+  detached.end();
+  await detachedEnded;
+  assert.deepEqual(afterDispose, ['before']);
+
+  const truncated = new PassThrough();
+  const truncatedLines = [];
+  readNewlineLines(truncated, line => truncatedLines.push(line));
+  const truncatedEnded = once(truncated, 'end');
+  truncated.write(Buffer.from([0xe2, 0x80]));
+  truncated.end();
+  await truncatedEnded;
+  assert.deepEqual(truncatedLines, ['\ufffd']);
 });

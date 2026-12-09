@@ -1,4 +1,9 @@
-import type { DeltaItemShape, DeltaPresentation } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  experimental_planStepsPresentation,
+  type DeltaItemShape,
+  type DeltaPresentation,
+  type ThreadEventPlanStep,
+} from "@get-bb/plugin-sdk/provider-bridge";
 import { BoundedMap } from "./runtime-primitives.ts";
 import {
   experimental_registerAcpDialect,
@@ -14,6 +19,9 @@ export type AcpDialectToolIdentity = AcpToolIdentity;
 export type DialectPresentation = DeltaPresentation;
 
 const PRESENTATION_DETAIL_MAX_LENGTH = 280;
+const PRESENTATION_TITLE_MAX_LENGTH = 160;
+const MCP_TOOL_PAYLOAD_MAX_CHARS = 64 * 1024;
+const INLINE_IMAGE_DATA_URL_PATTERN = /data:image\/[a-z0-9.+-]+(?:;[^,]*)?;base64,[a-z0-9+/_=-]+/giu;
 
 function truncatePresentationDetail(text: string): string {
   return text.length > PRESENTATION_DETAIL_MAX_LENGTH
@@ -40,6 +48,12 @@ export type AcpDialectToolClassification =
       kind: "tool_use";
       tool: string;
       detail?: string | null;
+      presentation: DialectPresentation;
+      item: DeltaItemShape;
+    }
+  | {
+      kind: "plan_steps";
+      steps: ThreadEventPlanStep[];
       presentation: DialectPresentation;
       item: DeltaItemShape;
     };
@@ -82,8 +96,13 @@ export const CANONICAL_ANTIGRAVITY_TOOLS: ReadonlySet<string> = new Set([
   // Background tasks & scheduling
   "manage_task",
   "schedule",
-  // User interaction
+  // User interaction & planning
   "ask_question",
+  "update_steps",
+  "enter_plan_mode",
+  "exit_plan_mode",
+  // MCP
+  "call_mcp_tool",
 ]);
 
 export function applyThreadCommandDescriptionMessage(
@@ -192,6 +211,137 @@ function notifyToolUpdate(event: AcpToolUpdateEvent): void {
       // Ignore listener failures
     }
   }
+}
+
+function mapAntigravityPlanStepStatus(raw: unknown): ThreadEventPlanStep["status"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  switch (raw.trim().toLowerCase()) {
+    case "in_progress":
+    case "active":
+      return "active";
+    case "done":
+    case "completed":
+    case "skipped":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "pending":
+      return "pending";
+    default:
+      return undefined;
+  }
+}
+
+export function parseAntigravityPlanSteps(rawSteps: unknown): ThreadEventPlanStep[] {
+  let source = rawSteps;
+  if (typeof source === "string") {
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(source)) return [];
+
+  const steps: ThreadEventPlanStep[] = [];
+  for (const entry of source) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const rawTitle = typeof obj.title === "string" ? obj.title : typeof obj.step === "string" ? obj.step : "";
+    const step = rawTitle.trim();
+    if (!step) continue;
+    const status = mapAntigravityPlanStepStatus(obj.status);
+    steps.push(status === undefined ? { step } : { step, status });
+  }
+  return steps;
+}
+
+function scrubInlineImageDataUrls(text: string): string {
+  return text.replace(INLINE_IMAGE_DATA_URL_PATTERN, "[image]");
+}
+
+function scrubToolPayloadValue(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return scrubInlineImageDataUrls(value);
+  if (depth >= 16 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((entry) => scrubToolPayloadValue(entry, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = scrubToolPayloadValue(entry, depth + 1);
+  }
+  return out;
+}
+
+function truncateToolText(text: string): string {
+  if (text.length <= MCP_TOOL_PAYLOAD_MAX_CHARS) return text;
+  const removed = text.length - MCP_TOOL_PAYLOAD_MAX_CHARS;
+  return `${text.slice(0, MCP_TOOL_PAYLOAD_MAX_CHARS)}\n…[${removed.toLocaleString("en-US")} more characters truncated]`;
+}
+
+function boundMcpToolArgs(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const scrubbed = scrubToolPayloadValue(value);
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(scrubbed);
+  } catch {
+    return undefined;
+  }
+  if (serialized === undefined) return undefined;
+  if (serialized.length <= MCP_TOOL_PAYLOAD_MAX_CHARS) return scrubbed;
+  const truncated = truncateToolText(typeof scrubbed === "string" ? scrubbed : serialized);
+  return typeof scrubbed === "string" ? truncated : { truncated };
+}
+
+interface ParsedMcpToolCall {
+  server?: string;
+  tool: string;
+  args?: unknown;
+}
+
+function parseCallMcpToolInput(
+  rawInput: Record<string, unknown>,
+  title?: string,
+): ParsedMcpToolCall {
+  const server =
+    typeof rawInput.ServerName === "string" && rawInput.ServerName.trim().length > 0
+      ? rawInput.ServerName.trim()
+      : undefined;
+  const rawToolName =
+    typeof rawInput.ToolName === "string" && rawInput.ToolName.trim().length > 0
+      ? rawInput.ToolName.trim()
+      : undefined;
+  const titleMatch =
+    !rawToolName && typeof title === "string"
+      ? /^MCP Tool\s+(.+)$/i.exec(title.trim())?.[1]?.trim()
+      : undefined;
+  const tool = rawToolName || titleMatch || "call_mcp_tool";
+
+  let args: unknown;
+  if (rawInput.Arguments !== undefined && rawInput.Arguments !== null) {
+    if (typeof rawInput.Arguments === "string") {
+      const trimmedArgs = rawInput.Arguments.trim();
+      if (trimmedArgs.length > 0) {
+        try {
+          const decoded: unknown = JSON.parse(trimmedArgs);
+          if (decoded !== null) args = decoded;
+        } catch {
+          args = rawInput.Arguments;
+        }
+      }
+    } else {
+      args = rawInput.Arguments;
+    }
+  } else if (server === undefined && rawToolName === undefined && Object.keys(rawInput).length > 0) {
+    args = rawInput;
+  }
+
+  const boundedArgs = boundMcpToolArgs(args);
+
+  return {
+    ...(server !== undefined ? { server } : {}),
+    tool,
+    ...(boundedArgs !== undefined ? { args: boundedArgs } : {}),
+  };
 }
 
 // Tool name inference
@@ -303,6 +453,25 @@ export function inferAntigravityToolName(event: { name?: string; title?: string;
       return "ask_question";
     }
 
+    // Has steps array where every entry carries a valid { title/step, status } shape -> "update_steps"
+    if (rawInput.steps !== undefined) {
+      const parsedSteps = parseAntigravityPlanSteps(rawInput.steps);
+      if (parsedSteps.length > 0 && parsedSteps.every((step) => step.status !== undefined)) {
+        return "update_steps";
+      }
+    }
+
+    // Has ServerName and ToolName without a different explicit tool name -> "call_mcp_tool"
+    if (
+      (typeof event.name !== "string" || !event.name.trim()) &&
+      typeof rawInput.ServerName === "string" &&
+      rawInput.ServerName.trim().length > 0 &&
+      typeof rawInput.ToolName === "string" &&
+      rawInput.ToolName.trim().length > 0
+    ) {
+      return "call_mcp_tool";
+    }
+
     // Has Path and (Target or Replacement) -> "edit_file"
     if (
       typeof rawInput.Path === "string" &&
@@ -356,6 +525,8 @@ export function mapAntigravityToolKind(toolName: string | null, fallbackKind?: A
     case "search_web":
     case "read_url_content":
       return "fetch";
+    case "call_mcp_tool":
+      return fallbackKind ?? "other";
     default:
       return fallbackKind ?? "other";
   }
@@ -365,6 +536,11 @@ export function toolIdentity(event: AcpToolUpdateEvent): AcpDialectToolIdentity 
   notifyToolUpdate(event);
   const toolName = inferAntigravityToolName(event);
   if (toolName) {
+    // Preserve wire kind on call_mcp_tool without stamping "other" onto kind-less updates,
+    // which would overwrite an open call's "execute" kind during SDK event merging.
+    if (toolName === "call_mcp_tool" && event.kind === undefined) {
+      return { name: toolName };
+    }
     return {
       name: toolName,
       kind: mapAntigravityToolKind(toolName, event.kind as AcpToolKind),
@@ -1181,9 +1357,135 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
       };
     }
 
+    case "update_steps": {
+      const steps = parseAntigravityPlanSteps(rawInput.steps);
+      return {
+        kind: "plan_steps",
+        steps,
+        presentation: experimental_planStepsPresentation(steps),
+        item: {
+          type: "planSteps",
+          steps,
+        },
+      };
+    }
+
+    case "enter_plan_mode": {
+      const reason =
+        typeof rawInput.reason === "string" && rawInput.reason.trim()
+          ? rawInput.reason.trim()
+          : undefined;
+      const firstLine = reason ? reason.split(/\r?\n/, 1)[0]?.trim() : undefined;
+      const cardTitle = firstLine
+        ? firstLine.length > 88
+          ? `${firstLine.slice(0, 85)}...`
+          : firstLine
+        : "Enter plan mode";
+      const presentation: DialectPresentation = {
+        label: { pending: "Entering plan mode", completed: "Entered plan mode" },
+        icon: { glyph: "Workflow" },
+        title: cardTitle,
+        ...(reason && reason !== cardTitle ? { detail: truncatePresentationDetail(reason) } : {}),
+      };
+      return {
+        kind: "tool_use",
+        tool: "enter_plan_mode",
+        detail: reason ? truncatePresentationDetail(reason) : null,
+        presentation,
+        item: {
+          type: "tool",
+          tool: "enter_plan_mode",
+          args: event.rawInput,
+        },
+      };
+    }
+
+    case "exit_plan_mode": {
+      const plan =
+        typeof rawInput.plan === "string" && rawInput.plan.trim() ? rawInput.plan.trim() : undefined;
+      const firstLine = plan
+        ? plan
+            .split(/\r?\n/)
+            .map((line) => line.replace(/^#+\s*/, "").trim())
+            .find((line) => line.length > 0 && !/^[-=]{3,}$/.test(line))
+        : undefined;
+      const cardTitle = firstLine
+        ? firstLine.length > 88
+          ? `${firstLine.slice(0, 85)}...`
+          : firstLine
+        : "Present plan";
+      const presentation: DialectPresentation = {
+        label: { pending: "Finalizing plan", completed: "Presented plan" },
+        icon: { glyph: "FileText" },
+        title: cardTitle,
+        ...(plan && plan !== cardTitle ? { detail: truncatePresentationDetail(plan) } : {}),
+      };
+      return {
+        kind: "tool_use",
+        tool: "exit_plan_mode",
+        detail: firstLine ?? null,
+        presentation,
+        item: {
+          type: "tool",
+          tool: "exit_plan_mode",
+          args: event.rawInput,
+        },
+      };
+    }
+
+    case "call_mcp_tool": {
+      const parsed = parseCallMcpToolInput(rawInput, event.title);
+      const rawCardTitle =
+        parsed.server && parsed.tool !== "call_mcp_tool"
+          ? `${parsed.server} / ${parsed.tool}`
+          : parsed.tool !== "call_mcp_tool"
+            ? parsed.tool
+            : parsed.server;
+      const singleLineTitle = rawCardTitle?.replace(/\s+/g, " ").trim();
+      const cardTitle =
+        singleLineTitle && singleLineTitle.length > PRESENTATION_TITLE_MAX_LENGTH
+          ? `${singleLineTitle.slice(0, PRESENTATION_TITLE_MAX_LENGTH - 3)}...`
+          : singleLineTitle || undefined;
+
+      const presentation: DialectPresentation = {
+        label: { pending: "Calling MCP tool", completed: "Called MCP tool" },
+        icon: { glyph: "Toolbox" },
+        ...(cardTitle ? { title: cardTitle } : {}),
+      };
+
+      const failedText =
+        event.status === "failed"
+          ? extractEventOutputText(event).trim()
+          : "";
+      const error = failedText ? truncateToolText(scrubInlineImageDataUrls(failedText)) : undefined;
+
+      return {
+        kind: "tool_use",
+        tool: parsed.tool,
+        detail: cardTitle ?? null,
+        presentation,
+        item: {
+          type: "tool",
+          tool: parsed.tool,
+          ...(parsed.server !== undefined ? { server: parsed.server } : {}),
+          ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+          ...(error !== undefined ? { error } : {}),
+        },
+      };
+    }
+
     default:
       return null;
   }
+}
+
+function supportsAntigravitySystemPromptAppend(meta: unknown): boolean {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const antigravity = (meta as Record<string, unknown>).antigravity;
+  if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return false;
+  const systemPrompt = (antigravity as Record<string, unknown>).systemPrompt;
+  if (!systemPrompt || typeof systemPrompt !== "object" || Array.isArray(systemPrompt)) return false;
+  return (systemPrompt as Record<string, unknown>).append === true;
 }
 
 // Dialect registration
@@ -1201,6 +1503,11 @@ export const antigravityAcpDialect: AcpDialect = {
   },
   normalizeCommandEvent,
   commandResult,
+  systemPromptParams(instructions, capabilities) {
+    return supportsAntigravitySystemPromptAppend(capabilities?.meta)
+      ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
+      : undefined;
+  },
 };
 
 let dialectRegistered = false;

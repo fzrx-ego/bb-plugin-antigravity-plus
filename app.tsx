@@ -3,6 +3,8 @@ import {
   Markdown,
   definePluginApp,
   experimental_useAppPanel,
+  experimental_useProviders,
+  experimental_useRpcMutation,
   experimental_useRpcQuery,
   experimental_useSidebarThreads,
   experimental_useTabVisible,
@@ -11,6 +13,12 @@ import {
   type ExperimentalThreadContextSegmentProps,
   type ExperimentalThreadTabProps,
 } from "@get-bb/plugin-sdk/app";
+import {
+  BUILTIN_ANTIGRAVITY_PROVIDER_ID,
+  builtinProviderNoticeMode,
+  builtinProviderRpcContract,
+  shouldShowBuiltinProviderNotice,
+} from "./builtin-provider.ts";
 import {
   swarmRpcContract,
   swarmMentionPattern,
@@ -484,6 +492,316 @@ function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps
   );
 }
 
+function CloseGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M4 4l8 8M12 4l-8 8" />
+    </svg>
+  );
+}
+
+function formatOpenThreads(count: number): string {
+  return `${count} open ${count === 1 ? "thread" : "threads"}`;
+}
+
+function useBuiltinProviderCoexistence() {
+  const query = experimental_useRpcQuery({
+    contract: builtinProviderRpcContract,
+    method: "getBuiltinProviderStatus",
+    input: {},
+  });
+  const setEnabledMutation = experimental_useRpcMutation({
+    contract: builtinProviderRpcContract,
+    method: "setBuiltinProviderEnabled",
+  });
+  const dismissMutation = experimental_useRpcMutation({
+    contract: builtinProviderRpcContract,
+    method: "dismissBuiltinProviderNotice",
+    optimistic(_input, cache) {
+      cache.update("getBuiltinProviderStatus", {}, (current) =>
+        current.kind === "present" ? { ...current, dismissed: true } : current,
+      );
+    },
+  });
+  const [toggling, setToggling] = useState(false);
+  const providerRoster = experimental_useProviders();
+  const builtinInRoster =
+    providerRoster.status === "ready"
+      ? providerRoster.providers.some((provider) => provider.id === BUILTIN_ANTIGRAVITY_PROVIDER_ID)
+      : null;
+
+  const refetchRef = useRef(query.refetch);
+  refetchRef.current = query.refetch;
+  const previousRosterPresenceRef = useRef<boolean | null>(null);
+
+  useEffect(() => {
+    if (builtinInRoster === null) return;
+    if (
+      previousRosterPresenceRef.current !== null &&
+      previousRosterPresenceRef.current !== builtinInRoster
+    ) {
+      void refetchRef.current();
+    }
+    previousRosterPresenceRef.current = builtinInRoster;
+  }, [builtinInRoster]);
+
+  const isToggling = toggling || setEnabledMutation.isPending;
+  const isPending = isToggling || dismissMutation.isPending;
+  const mutationError = setEnabledMutation.error ?? dismissMutation.error;
+
+  async function setEnabled(enabled: boolean): Promise<void> {
+    setEnabledMutation.reset();
+    dismissMutation.reset();
+    setToggling(true);
+    try {
+      await setEnabledMutation.mutate({ enabled });
+      await refetchRef.current();
+    } catch {
+      // Surface through mutationError.
+    } finally {
+      setToggling(false);
+    }
+  }
+
+  async function dismiss(): Promise<void> {
+    setEnabledMutation.reset();
+    dismissMutation.reset();
+    try {
+      await dismissMutation.mutate({});
+    } catch {
+      // Surface through mutationError.
+    }
+  }
+
+  return {
+    query,
+    status: query.data,
+    isPending,
+    isToggling,
+    isDismissing: dismissMutation.isPending,
+    mutationError,
+    setEnabled,
+    dismiss,
+  };
+}
+
+function BuiltinProviderNoticeOverlay() {
+  const { status, isPending, isToggling, mutationError, setEnabled, dismiss } =
+    useBuiltinProviderCoexistence();
+
+  if (!shouldShowBuiltinProviderNotice(status)) return null;
+
+  const mode = builtinProviderNoticeMode(status);
+  const openCount = status.openThreadCount;
+
+  let body: string;
+  switch (mode) {
+    case "clean-hide":
+      body =
+        "BB's built-in Antigravity and Antigravity Provider + are both enabled. You have no open threads on the built-in provider, so hiding it leaves one Antigravity option in your picker.";
+      break;
+    case "active-threads": {
+      const count = openCount ?? 0;
+      const subject = count === 1 ? "that thread keeps" : "those threads keep";
+      const target = count === 1 ? "it" : "them";
+      body = `You have ${formatOpenThreads(count)} on BB's built-in Antigravity. Both providers stay enabled so ${subject} working. Hiding the built-in provider pauses replies on ${target} until re-enabled.`;
+      break;
+    }
+    case "unknown-threads":
+      body =
+        "BB's built-in Antigravity and Antigravity Provider + are both enabled. Hiding the built-in provider leaves one Antigravity option in your picker and pauses replies on any open built-in threads until re-enabled.";
+      break;
+    default: {
+      const _exhaustive: never = mode;
+      return _exhaustive;
+    }
+  }
+
+  return (
+    <aside
+      role="region"
+      aria-label="Antigravity provider coexistence"
+      style={{ width: 360, maxWidth: "calc(100vw - 2rem)" }}
+      className="fixed bottom-4 right-4 z-40 rounded-lg border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-lg"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="font-semibold text-foreground">Two Antigravity providers are active</div>
+        <button
+          type="button"
+          disabled={isPending}
+          onClick={() => void dismiss()}
+          aria-label="Keep both and dismiss"
+          className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+        >
+          <CloseGlyph className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <p className="mt-1.5 leading-relaxed text-muted-foreground">{body}</p>
+      {mutationError && (
+        <div
+          role="alert"
+          className="mt-2 rounded border border-destructive/30 bg-destructive/15 px-2 py-1 text-[11px] text-destructive"
+        >
+          {mutationError.message}
+        </div>
+      )}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {mode === "clean-hide" ? (
+          <>
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={() => void setEnabled(false)}
+              className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {isToggling ? "Hiding..." : "Hide built-in Antigravity"}
+            </button>
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={() => void dismiss()}
+              className="rounded-md border border-border bg-card px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+            >
+              Keep both
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={() => void dismiss()}
+              className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              Keep both for now
+            </button>
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={() => void setEnabled(false)}
+              className="rounded-md border border-border bg-card px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+            >
+              {isToggling ? "Hiding..." : "Hide built-in anyway"}
+            </button>
+          </>
+        )}
+      </div>
+      <p className="mt-2 text-[11px] text-muted-foreground">
+        Change anytime in Settings -&gt; Installed plugins -&gt; Antigravity Provider + or Settings -&gt; Providers.
+      </p>
+    </aside>
+  );
+}
+
+function BuiltinProviderSettingsSection() {
+  const { query, status, isPending, isToggling, mutationError, setEnabled } =
+    useBuiltinProviderCoexistence();
+
+  if (query.isLoading && !status) {
+    return (
+      <div className="rounded-md border border-border bg-card p-3 text-xs text-muted-foreground">
+        Checking built-in Antigravity provider status...
+      </div>
+    );
+  }
+
+  if (query.error && !status) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/15 p-3 text-xs text-destructive">
+        <span>Could not load built-in Antigravity status: {query.error.message}</span>
+        <button
+          type="button"
+          onClick={() => void query.refetch()}
+          className="rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-accent"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (!status || status.kind === "absent") {
+    return (
+      <div className="rounded-md border border-border bg-card p-3 text-xs text-muted-foreground">
+        BB&apos;s built-in Antigravity provider (<code className="rounded bg-muted px-1 py-0.5 text-[11px]">{BUILTIN_ANTIGRAVITY_PROVIDER_ID}</code>) is not registered on this server, so only Antigravity Provider + appears in the picker.
+      </div>
+    );
+  }
+
+  const nextEnabled = !status.enabled;
+  const statusTone = status.enabled
+    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+    : "bg-muted text-muted-foreground border-border";
+
+  let detailCopy: string;
+  if (!status.enabled) {
+    detailCopy =
+      "Built-in Antigravity is hidden from the new-thread picker, leaving only Antigravity Provider +. Re-enable it anytime to reply to older built-in threads.";
+  } else if (status.openThreadCount === 0) {
+    detailCopy =
+      "Both built-in Antigravity and Antigravity Provider + appear in the new-thread picker. You have no open built-in threads.";
+  } else if (status.openThreadCount !== null) {
+    detailCopy = `Disabling built-in Antigravity removes it from the new-thread picker and pauses replies on your ${formatOpenThreads(status.openThreadCount)} until you re-enable it.`;
+  } else {
+    detailCopy =
+      "Disabling built-in Antigravity removes it from the new-thread picker and pauses replies on any open built-in threads until you re-enable it.";
+  }
+
+  return (
+    <div className="space-y-2.5 rounded-md border border-border bg-card p-3 text-xs text-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-foreground">
+            {status.displayName} (
+            <code className="rounded bg-muted px-1 py-0.5 text-[11px]">{status.providerId}</code>)
+          </span>
+          <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusTone}`}>
+            {status.enabled ? "Enabled" : "Disabled"}
+          </span>
+          {status.openThreadCount !== null && (
+            <span className="text-[11px] text-muted-foreground">
+              · {formatOpenThreads(status.openThreadCount)}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          disabled={isPending}
+          onClick={() => void setEnabled(nextEnabled)}
+          className="rounded-md border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+        >
+          {isToggling
+            ? "Updating..."
+            : status.enabled
+              ? "Disable built-in"
+              : "Re-enable built-in"}
+        </button>
+      </div>
+      <p className="leading-relaxed text-muted-foreground">{detailCopy}</p>
+      {mutationError && (
+        <div
+          role="alert"
+          className="rounded border border-destructive/30 bg-destructive/15 px-2 py-1 text-[11px] text-destructive"
+        >
+          {mutationError.message}
+        </div>
+      )}
+      <p className="text-[11px] text-muted-foreground">
+        Controls the same built-in provider toggle as BB&apos;s Settings -&gt; Providers.
+      </p>
+    </div>
+  );
+}
+
 function AntigravityErrorStatusOverlay() {
   const sidebar = experimental_useSidebarThreads();
 
@@ -512,9 +830,22 @@ export default definePluginApp((app) => {
     },
   });
 
-  app.slots.experimental_appOverlay({
+  app.slots.experimental_appOverlay?.({
     id: "error-status-sync",
     component: AntigravityErrorStatusOverlay,
+  });
+
+  app.slots.experimental_appOverlay?.({
+    id: "builtin-provider-notice",
+    component: BuiltinProviderNoticeOverlay,
+  });
+
+  app.slots.settingsSection?.({
+    id: "builtin-provider",
+    title: "Built-in Antigravity coexistence",
+    description:
+      "Control whether BB's built-in Antigravity provider stays visible alongside Antigravity Provider +.",
+    component: BuiltinProviderSettingsSection,
   });
 
   app.slots.experimental_tab({

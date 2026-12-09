@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readFileSync, existsSync, readdirSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createBackgroundTaskTracker, normalizeFileUri, deriveTranscriptPathFromLogFile, extractToolOutputText, withTaskStateLock } from '../background-tasks.ts';
@@ -956,3 +956,45 @@ test('withTaskStateLock returns false on lock contention but propagates callback
   );
   assert.equal(existsSync(`${path}.lock`), false, 'lockfile must still be released when callback throws');
 });
+
+test(
+  'non-ENOENT read error on background-tasks.json preserves persisted records instead of overwriting them',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  t => {
+    const path = statePath(t);
+    const otherHostRecord = {
+      threadId: 'thr-other',
+      taskId: 'other-bg',
+      taskType: 'local_bash',
+      description: 'Other host command',
+      parentToolCallId: 'tool-other',
+      startedAt: Date.now(),
+    };
+    writeFileSync(path, `${JSON.stringify({ version: 1, tasks: [otherHostRecord] })}\n`);
+    const tr = tracker(t, { persistPath: path });
+    chmodSync(path, 0o000);
+    t.after(() => {
+      try { chmodSync(path, 0o600); } catch {}
+    });
+
+    // Recording a new task while the state file cannot be read must not clobber the existing file.
+    tr.handleToolEventForThread('thr-local', command('local-bg'));
+
+    chmodSync(path, 0o600);
+    const duringFailure = JSON.parse(readFileSync(path, 'utf8'));
+    assert.deepEqual(
+      duringFailure.tasks.map(task => task.taskId),
+      ['other-bg'],
+      'transient non-ENOENT read failure must not overwrite persisted tasks from other hosts',
+    );
+
+    // Once readable again, the queued write merges with the preserved record on the next flush/dispose.
+    tr.dispose();
+    const afterRecovery = JSON.parse(readFileSync(path, 'utf8'));
+    assert.deepEqual(
+      afterRecovery.tasks.map(task => task.taskId).sort(),
+      ['local-bg', 'other-bg'],
+      'queued pending write must merge cleanly once the state file becomes readable again',
+    );
+  },
+);

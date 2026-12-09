@@ -50,7 +50,8 @@ function clampUsedPercent(remainingFraction: number): number {
 function normalizeResetIso(resetTime: string | null | undefined): string | null {
   if (!resetTime) return null;
   const parsed = new Date(resetTime);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  const ms = parsed.getTime();
+  return Number.isNaN(ms) || ms <= 0 ? null : parsed.toISOString();
 }
 
 function collapseWhitespace(text: string): string {
@@ -123,6 +124,7 @@ export function normalizeAntigravityUsageOutput(stdout: string): ProviderUsageRe
   } catch {
     if (isUnauthenticatedFailure(trimmed)) return { supported: true, usage: { status: "unauthenticated" } };
     if (isExpiredFailure(trimmed)) return { supported: true, usage: { status: "expired" } };
+    if (isIneligibleFailure(trimmed)) return ineligibleQuotaResult();
     return {
       supported: true,
       usage: {
@@ -138,6 +140,7 @@ export function normalizeAntigravityUsageOutput(stdout: string): ProviderUsageRe
   if (!parsed.success) {
     if (isUnauthenticatedFailure(trimmed)) return { supported: true, usage: { status: "unauthenticated" } };
     if (isExpiredFailure(trimmed)) return { supported: true, usage: { status: "expired" } };
+    if (isIneligibleFailure(trimmed)) return ineligibleQuotaResult();
     return {
       supported: true,
       usage: {
@@ -219,6 +222,27 @@ function apiKeyQuotaResult(): ProviderUsageResult {
   };
 }
 
+function isIneligibleFailure(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("eligibility check failed") ||
+    lower.includes("not eligible for antigravity") ||
+    lower.includes("not currently available in your location")
+  );
+}
+
+function ineligibleQuotaResult(): ProviderUsageResult {
+  return {
+    supported: true,
+    usage: {
+      status: "error",
+      message: "Antigravity CLI print mode rejected this account as ineligible in this region, so usage could not be read. ACP threads may still work.",
+      planLabel: null,
+      accountEmail: null,
+    },
+  };
+}
+
 export async function readAntigravityProviderUsage(options?: {
   command?: string;
   cwd?: string;
@@ -260,6 +284,9 @@ export async function readAntigravityProviderUsage(options?: {
     if (usage.status === "error" && isExpiredFailure(combined)) {
       return { supported: true, usage: { status: "expired" } };
     }
+    if (usage.status === "error" && isIneligibleFailure(combined)) {
+      return ineligibleQuotaResult();
+    }
     return normalized;
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
@@ -277,6 +304,9 @@ export async function readAntigravityProviderUsage(options?: {
     }
     if (isExpiredFailure(combined)) {
       return { supported: true, usage: { status: "expired" } };
+    }
+    if (isIneligibleFailure(combined)) {
+      return ineligibleQuotaResult();
     }
     return {
       supported: true,

@@ -1,11 +1,15 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoundedMap } from "./runtime-primitives.ts";
 import { registerAntigravityAuthReload } from "./auth-reload.ts";
+import {
+  builtinProviderRpcContract,
+  registerBuiltinProviderCoexistence,
+} from "./builtin-provider.ts";
 import { ANTIGRAVITY_ACP_DIALECT_ID } from "./dialect.ts";
 import { emptySwarmBoardSnapshot, hostContract, swarmRpcContract } from "./swarm-contract.ts";
 import { registerAntigravityUsageSource } from "./usage.ts";
 
-export { swarmRpcContract };
+export { builtinProviderRpcContract, swarmRpcContract };
 
 const PROVIDER_ID = "antigravity-plus";
 const MAX_THREAD_IDENTITY_CACHE = 256;
@@ -47,6 +51,7 @@ export default async function antigravity(bb: BbPluginApi) {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
   });
+  registerBuiltinProviderCoexistence(bb);
 
   if (hostClient && bb.rpc?.register) {
     const threadIdentityCache = new BoundedMap<string, CachedThreadTarget>(MAX_THREAD_IDENTITY_CACHE);
@@ -242,9 +247,11 @@ export default async function antigravity(bb: BbPluginApi) {
       ],
       project: [
         { path: ".agents/skills", ancestors: true },
-        ".agent/skills",
+        { path: ".agent/skills", ancestors: true },
       ],
     },
+    // Installed agy plugins: host-only paths and per-plugin enablement, answered by host.ts.
+    experimental_resolvesNativeRoots: true,
     experimental_visibility: "always",
     maintenance: { health: true, usage: true, installation: true },
     capabilities: {

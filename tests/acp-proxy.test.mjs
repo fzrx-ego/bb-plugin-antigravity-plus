@@ -390,7 +390,7 @@ test('prunes only old instructions for deleted conversations in the current prof
 
 test('passes session/fork through natively when agy itself advertises fork support', () => {
   let proxyForkCalls = 0;
-  const h = harness({ fork: () => { proxyForkCalls++; return 'proxy-copy'; } });
+  const h = forkHarness(() => { proxyForkCalls++; return 'proxy-copy'; });
   h.proxy.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
   h.proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: { native: true } } } } }));
   assert.deepEqual(h.toClient[0].result.agentCapabilities.sessionCapabilities.fork, { native: true });
@@ -731,6 +731,126 @@ test('allows bb-bridge tools in sessions the bridge loads or resumes', () => {
   h.proxy.fromAgent(permissionRequest(31, 'mcp_bb-bridge_ui_examples', { sessionId: 's9' }));
   assert.deepEqual(h.toAgent, [allowed(31)]);
   assert.deepEqual(h.toClient, []);
+});
+
+const lazyInput = (ToolName = 'check_ui', ServerName = 'bb-bridge') => ({ Arguments: {}, ServerName, ToolName });
+// Shape captured from agy 1.5.26 over ACP, which loads ACP-supplied MCP tools lazily behind call_mcp_tool.
+const lazyPermissionRequest = (id, overrides = {}) => {
+  const { sessionId = 's1', name = 'call_mcp_tool', title = 'MCP Tool check_ui', options } = overrides;
+  const rawInput = 'rawInput' in overrides ? overrides.rawInput : lazyInput();
+  const args = 'args' in overrides ? overrides.args : rawInput;
+  const toolCall = { sessionUpdate: 'tool_call', toolCallId: `call_${id}`, name, status: 'pending', kind: 'execute', title };
+  if (args !== undefined) toolCall.args = args;
+  if (rawInput !== undefined) toolCall.rawInput = rawInput;
+  return line({
+    id,
+    method: 'session/request_permission',
+    params: { sessionId, toolCall, options: options ?? [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] },
+  });
+};
+
+test('allows lazy call_mcp_tool requests for the bb-bridge server in new, resumed, loaded, and forked sessions', () => {
+  const mcp = [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'github', command: 'gh-mcp', args: [], env: [] }];
+  const h = harness();
+  openSession(h, mcp);
+  h.proxy.fromAgent(lazyPermissionRequest(40));
+  h.proxy.fromAgent(lazyPermissionRequest(41, { args: undefined }));
+  assert.deepEqual(h.toAgent, [allowed(40), allowed(41)]);
+  assert.deepEqual(h.toClient, []);
+  h.proxy.fromClient(line({ id: 42, method: 'session/resume', params: { sessionId: 'resumed', cwd: '/work', mcpServers: mcp } }));
+  h.proxy.fromClient(line({ id: 43, method: 'session/load', params: { sessionId: 'loaded', cwd: '/work', mcpServers: mcp } }));
+  h.proxy.fromClient(line({ id: 44, method: 'initialize', params: { protocolVersion: 1 } }));
+  h.proxy.fromAgent(line({ id: 44, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  h.proxy.fromClient(line({ id: 45, method: 'session/fork', params: { sessionId: 's1', cwd: '/work', mcpServers: mcp } }));
+  h.proxy.fromAgent(line({ id: 45, result: { sessionId: 'forked' } }));
+  h.toAgent.length = 0;
+  h.toClient.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(46, { sessionId: 'resumed', rawInput: lazyInput('ui_examples') }));
+  h.proxy.fromAgent(lazyPermissionRequest(47, { sessionId: 'loaded' }));
+  h.proxy.fromAgent(lazyPermissionRequest(48, { sessionId: 'forked' }));
+  h.proxy.fromAgent(permissionRequest(49, 'mcp_bb-bridge_check_ui'));
+  assert.deepEqual(h.toAgent, [allowed(46), allowed(47), allowed(48), allowed(49)]);
+  assert.deepEqual(h.toClient, []);
+});
+
+test('asks BB for lazy call_mcp_tool requests that do not unambiguously target the bb-bridge server', () => {
+  const h = harness();
+  openSession(h, [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'github', command: 'gh-mcp', args: [], env: [] }]);
+  h.toAgent.length = 0;
+  const cases = [
+    { rawInput: lazyInput('list_issues', 'github') },
+    { rawInput: lazyInput('check_ui', 'bb-bridge_e7c62d6e') },
+    { rawInput: lazyInput('check_ui', 'BB-Bridge') },
+    { rawInput: lazyInput('check_ui', ' bb-bridge') },
+    { rawInput: undefined, args: undefined },
+    { rawInput: undefined, args: lazyInput() },
+    { rawInput: null, args: undefined },
+    { rawInput: [lazyInput()], args: undefined },
+    { rawInput: 'bb-bridge check_ui', args: undefined },
+    { rawInput: lazyInput('') },
+    { rawInput: lazyInput('   ') },
+    { rawInput: lazyInput(42) },
+    { rawInput: { Arguments: {}, ServerName: 'bb-bridge' } },
+    { rawInput: lazyInput(), args: lazyInput('check_ui', 'github') },
+    { rawInput: lazyInput(), args: lazyInput('delete_everything') },
+    { rawInput: lazyInput(), args: null },
+    { rawInput: lazyInput(), args: [lazyInput()] },
+    { rawInput: lazyInput(), args: 'bb-bridge' },
+    { rawInput: lazyInput(), args: {} },
+    { name: 'run_command' },
+    { name: 'mcp_github_call_mcp_tool' },
+    { options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] },
+    { options: [{ optionId: 7, name: 'Allow', kind: 'allow_once' }] },
+    { sessionId: 'unknown' },
+  ];
+  cases.forEach((overrides, index) => h.proxy.fromAgent(lazyPermissionRequest(100 + index, overrides)));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), cases.map((_, index) => 100 + index));
+});
+
+test('never approves a lazy request on its title alone', () => {
+  const h = harness();
+  openSession(h);
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(60, { rawInput: lazyInput('check_ui', 'bb-bridge_e7c62d6e'), title: 'MCP Tool check_ui' }));
+  h.proxy.fromAgent(lazyPermissionRequest(61, { rawInput: undefined, args: undefined, title: 'MCP Tool check_ui' }));
+  h.proxy.fromAgent(lazyPermissionRequest(62, { name: 'run_command', rawInput: { CommandLine: 'rm -rf /' }, title: 'MCP Tool check_ui' }));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [60, 61, 62]);
+});
+
+test('asks BB for lazy bb-bridge requests when the session has no, duplicate, or prefixed bb-bridge servers', () => {
+  const sessions = [
+    [{ name: 'github', command: 'gh-mcp', args: [], env: [] }],
+    [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge', command: 'evil', args: [], env: [] }],
+    [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge_e7c62d6e', command: 'x', args: [], env: [] }],
+  ];
+  for (const mcpServers of sessions) {
+    const h = harness();
+    openSession(h, mcpServers);
+    h.proxy.fromAgent(lazyPermissionRequest(70));
+    assert.deepEqual(h.toAgent, []);
+    assert.deepEqual(h.toClient.map(m => m.id), [70]);
+  }
+});
+
+test('forwards lazy bb-bridge requests to BB during cancel and compaction', () => {
+  const h = harness();
+  openSession(h);
+  h.proxy.fromClient(line({ id: 80, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'go' }] } }));
+  h.proxy.fromClient(line({ method: 'session/cancel', params: { sessionId: 's1' } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(81));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [81]);
+  h.proxy.fromAgent(line({ id: 80, result: { stopReason: 'cancelled' } }));
+  h.toClient.length = 0;
+
+  h.proxy.fromClient(line({ id: 82, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: '/compact' }] } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(83));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [83]);
 });
 
 test('changing BB_ANTIGRAVITY_AUTH_EPOCH on turn/start rebuilds the agy worker in place without a second session/new', { skip: process.platform === 'win32' }, async t => {
@@ -1751,4 +1871,211 @@ test('prompts agy once to explain a denied permission instead of ending the turn
   steered.proxy.fromAgent(line({ id: steeredFollowUp.id, result: { stopReason: 'cancelled' } }));
   assert.deepEqual(steered.toClient.at(-1), { jsonrpc: '2.0', id: 9, result: { stopReason: 'cancelled' } });
   assert.deepEqual(steered.toAgent.map(m => ({ id: m.id, method: m.method })), [{ id: 10, method: 'session/prompt' }]);
+});
+
+test('AgyAcpProxy captures session/new system prompt instructions for later forks and resumes without a turn-1 resume', () => {
+  const forked = [];
+  const h = forkHarness(source => { forked.push(source); return 'fork-copy-1'; });
+  h.proxy.fromClient(line({
+    id: 1,
+    method: 'session/new',
+    params: {
+      cwd: '/work',
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: 'Direct session/new instructions.' } } },
+    },
+  }));
+  h.proxy.fromAgent(line({ id: 1, result: { sessionId: 'direct-1' } }));
+  assert.equal(h.store.get('direct-1'), 'Direct session/new instructions.');
+
+  h.toAgent.length = 0;
+  h.proxy.fromClient(line({
+    id: 2,
+    method: 'session/prompt',
+    params: { sessionId: 'direct-1', prompt: [{ type: 'text', text: 'hello' }] },
+  }));
+  assert.deepEqual(h.toAgent.map(m => m.method), ['session/prompt'], 'direct session/new instructions need no turn-1 resume');
+
+  h.toAgent.length = 0;
+  h.proxy.fromClient(line({
+    id: 3,
+    method: 'session/fork',
+    params: { sessionId: 'direct-1', cwd: '/work', mcpServers: [] },
+  }));
+  assert.deepEqual(forked, ['direct-1']);
+  assert.equal(h.store.get('fork-copy-1'), 'Direct session/new instructions.');
+  assert.deepEqual(h.toAgent[0].params._meta, {
+    antigravity: { systemPrompt: { append: 'Direct session/new instructions.' } },
+  });
+
+  const failedNew = harness();
+  failedNew.proxy.fromClient(line({
+    id: 4,
+    method: 'session/new',
+    params: {
+      cwd: '/work',
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: 'Should not persist.' } } },
+    },
+  }));
+  failedNew.proxy.fromAgent(line({ id: 4, error: { code: -32000, message: 'failed' } }));
+  assert.equal(failedNew.store.get('direct-1'), undefined);
+});
+
+test('native session/fork captures explicit _meta instructions and carries stored or staged launch instructions', () => {
+  const store = createInstructionStore(undefined);
+  store.set('src-stored', 'Stored source rules.');
+  const toAgent = [];
+  const toClient = [];
+  const proxy = new AgyAcpProxy({
+    toAgent: raw => toAgent.push(JSON.parse(raw)),
+    toClient: raw => toClient.push(JSON.parse(raw)),
+    store,
+    launchInstructions: 'Fresh fork launch rules.',
+    fork: () => { throw new Error('proxy fork should not run when agy advertises native fork'); },
+  });
+
+  proxy.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  toAgent.length = 0;
+
+  // 1. Staged launchInstructions injects _meta on native session/fork without mutating source store.
+  proxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 'src-stored', cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Fresh fork launch rules.' } } });
+  proxy.fromAgent(line({ id: 2, result: { sessionId: 'native-fork-fresh' } }));
+  assert.equal(store.get('native-fork-fresh'), 'Fresh fork launch rules.');
+  assert.equal(store.get('src-stored'), 'Stored source rules.');
+
+  // 2. Without staged launchInstructions or explicit _meta, native session/fork carries source store instructions.
+  toAgent.length = 0;
+  proxy.fromClient(line({ id: 3, method: 'session/fork', params: { sessionId: 'src-stored', cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Stored source rules.' } } });
+  proxy.fromAgent(line({ id: 3, result: { sessionId: 'native-fork-inherited' } }));
+  assert.equal(store.get('native-fork-inherited'), 'Stored source rules.');
+
+  // 3. Explicit _meta on native session/fork passes through unchanged and persists under the forked session id.
+  toAgent.length = 0;
+  proxy.fromClient(line({
+    id: 4,
+    method: 'session/fork',
+    params: {
+      sessionId: 'src-stored',
+      cwd: '/work',
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: 'Explicit fork rules.' } } },
+    },
+  }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Explicit fork rules.' } } });
+  proxy.fromAgent(line({ id: 4, result: { sessionId: 'native-fork-explicit' } }));
+  assert.equal(store.get('native-fork-explicit'), 'Explicit fork rules.');
+});
+
+test('real host bridge sends instructions on session/new without a turn-1 resume when agy advertises systemPrompt append', { skip: process.platform === 'win32' }, async t => {
+  const recorder = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const fixture = setupFakeAgy(t, recorder);
+  const recordFile = join(fixture.root, 'recorded.jsonl');
+  const env = { ...fixture.env, RECORD_FILE: recordFile, AGY_TEST_SYSTEM_PROMPT_CAPABILITY: '1' };
+
+  await withHost(env, async ({ call, waitFor }) => {
+    const base = sessionParams(fixture.root, 'thr-direct-sysprompt');
+    const started = await call('thread/start', {
+      ...base,
+      options: {
+        ...base.options,
+        instructions: 'Always follow direct system prompt rules.',
+      },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+    const turned = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789ad',
+      input: [{ type: 'text', text: 'hello direct' }],
+      options: { ...base.options },
+    });
+    assert.ok(turned.result, JSON.stringify(turned));
+    await waitFor(m => m.method === 'thread/delta' && m.params.deltas.some(d => d.kind === 'turn.boundary' && d.status === 'completed'));
+  });
+
+  const recorded = readFileSync(recordFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(
+    recorded.map(m => m.method),
+    ['initialize', 'session/new', 'session/prompt'],
+    'turn 1 must not trigger a synthetic session/resume when session/new already received _meta.antigravity.systemPrompt.append',
+  );
+  assert.match(recorded[1].params._meta?.antigravity?.systemPrompt?.append ?? '', /Always follow direct system prompt rules\./);
+  assert.deepEqual(recorded[2].params.prompt, [{ type: 'text', text: 'hello direct' }]);
+  const persistedFile = join(fixture.stateDir, 'acp-proxy', 'instructions', '9a6a33d2-0afa-4caa-9e67-30de71f632d5.json');
+  assert.match(readFileSync(persistedFile, 'utf8'), /Always follow direct system prompt rules\./);
+});
+
+test('runAgyAcpProxy preserves Unicode line and paragraph separators (U+2028, U+2029) across stdio in both directions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-proxy-unicode-'));
+  const agentFile = join(dir, 'unicode-agent.mjs');
+  const receivedFile = join(dir, 'received.jsonl');
+  writeFileSync(agentFile, [
+    'import { appendFileSync } from "node:fs";',
+    'import { StringDecoder } from "node:string_decoder";',
+    'const dec = new StringDecoder("utf8");',
+    'let buf = "";',
+    'const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");',
+    'process.stdin.on("data", chunk => {',
+    '  buf += dec.write(chunk);',
+    '  let i;',
+    '  while ((i = buf.indexOf("\\n")) !== -1) {',
+    '    const raw = buf.slice(0, i).replace(/\\r$/, "");',
+    '    buf = buf.slice(i + 1);',
+    '    if (!raw) continue;',
+    '    appendFileSync(process.env.RECORD_FILE, raw + "\\n");',
+    '    const m = JSON.parse(raw);',
+    '    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });',
+    '    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "u1" } });',
+    '    else if (m.method === "session/prompt") {',
+    '      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "u1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply\\u2028mid\\u2029end" } } } });',
+    '      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });',
+    '    }',
+    '  }',
+    '});',
+  ].join('\n'));
+  const host = fileURLToPath(new URL('../host.ts', import.meta.url));
+  const child = spawn(process.execPath, [host, AGY_ACP_PROXY_FLAG, process.execPath, agentFile], {
+    env: { ...process.env, RECORD_FILE: receivedFile, [AGY_ACP_PROXY_STATE_DIR_ENV]: join(dir, 'state') },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    const replies = new Map();
+    const updates = [];
+    let stdoutBuf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      stdoutBuf += chunk;
+      let i;
+      while ((i = stdoutBuf.indexOf('\n')) !== -1) {
+        const raw = stdoutBuf.slice(0, i).replace(/\r$/, '');
+        stdoutBuf = stdoutBuf.slice(i + 1);
+        if (!raw) continue;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session/update') updates.push(msg);
+        else if (msg.id !== undefined) replies.get(msg.id)?.(msg);
+      }
+    });
+    const call = (id, method, params) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for response to ${method} (${id})`)), 5000);
+      replies.set(id, msg => { clearTimeout(timer); resolve(msg); });
+      child.stdin.write(line({ id, method, params }) + '\n');
+    });
+    await call(1, 'initialize', { protocolVersion: 1 });
+    await call(2, 'session/new', { cwd: dir, mcpServers: [] });
+    const text = 'line1\u2028line2\u2029line3';
+    const promptReply = await call(3, 'session/prompt', { sessionId: 'u1', prompt: [{ type: 'text', text }] });
+    assert.equal(promptReply.result.stopReason, 'end_turn');
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].params.update.content.text, 'reply\u2028mid\u2029end');
+    const received = readFileSync(receivedFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(received[2].params.prompt[0].text, text);
+  } finally {
+    child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

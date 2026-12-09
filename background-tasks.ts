@@ -126,10 +126,18 @@ export function defaultBackgroundTaskStatePath(): string {
 function readTaskState(path: string, maxAgeMs: number): {
   records: PersistedBackgroundTask[];
   pruned: boolean;
+  readFailed: boolean;
 } {
-  const empty = { records: [], pruned: false };
+  const empty = { records: [], pruned: false, readFailed: false };
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return empty;
+    return { records: [], pruned: false, readFailed: true };
+  }
   let parsed: unknown;
-  try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch { return empty; }
+  try { parsed = JSON.parse(raw); } catch { return empty; }
   if (!parsed || typeof parsed !== 'object') return empty;
   const file = parsed as { version?: unknown; tasks?: unknown };
   if (file.version !== 1 || !Array.isArray(file.tasks)) return empty;
@@ -151,7 +159,7 @@ function readTaskState(path: string, maxAgeMs: number): {
       ...(typeof task.outputFile === 'string' ? { outputFile: task.outputFile } : {}),
     });
   }
-  return { records, pruned: records.length < file.tasks.length };
+  return { records, pruned: records.length < file.tasks.length, readFailed: false };
 }
 
 /** Coordinates concurrent host writers on the same machine via an atomic O_EXCL lockfile. */
@@ -280,7 +288,9 @@ export function createBackgroundTaskTracker(options: {
   function flushPendingWrites() {
     if (!persistPath || !pendingWrites.size) return;
     const saved = withTaskStateLock(persistPath, () => {
-      const records = new Map(readTaskState(persistPath, maxAge).records.map(record => [recordKey(record), record]));
+      const current = readTaskState(persistPath, maxAge);
+      if (current.readFailed) return false;
+      const records = new Map(current.records.map(record => [recordKey(record), record]));
       for (const change of pendingWrites.values()) {
         const key = recordKey(change.record);
         const existing = records.get(key);
@@ -550,6 +560,7 @@ export function createBackgroundTaskTracker(options: {
     if (pruned) {
       withTaskStateLock(persistPath, () => {
         const current = readTaskState(persistPath, maxAge);
+        if (current.readFailed) return false;
         initial = current.records;
         return !current.pruned || writeTaskState(persistPath, current.records);
       });

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  deltaItemShapeSchema,
+  deltaPresentationSchema,
+} from '@get-bb/plugin-sdk/provider-bridge';
+import {
   ANTIGRAVITY_ACP_DIALECT_ID,
   CANONICAL_ANTIGRAVITY_TOOLS,
   antigravityAcpDialect,
@@ -963,4 +967,381 @@ test('only safe integers are accepted as command exit codes', () => {
   assert.equal(structuredCommandExitCode({ exit_code: '9007199254740993' }), null);
   assert.equal(structuredCommandExitCode({ exit_code: '-1' }), -1);
   assert.equal(parseAntigravityCommandOutput('Command exited with code 9007199254740993').exitCode, null);
+});
+
+test('update_steps classifies into native BB planSteps with suppressed timeline presentation', () => {
+  const fullEvent = {
+    toolCallId: 'plan_1',
+    sessionUpdate: 'tool_call',
+    title: 'update_steps',
+    rawInput: {
+      steps: [
+        { title: 'Ground in schemas', status: 'done' },
+        { title: 'Write failing tests', status: 'in_progress' },
+        { title: 'Optional cleanup', status: 'skipped' },
+        { title: 'Broken step', status: 'failed' },
+        { title: 'Verify live', status: 'pending' },
+      ],
+    },
+  };
+  const classified = classifyToolCall(fullEvent);
+  assert.ok(classified, 'update_steps must be classified');
+  assert.equal(classified.kind, 'plan_steps');
+  assert.deepEqual(deltaItemShapeSchema.parse(classified.item), {
+    type: 'planSteps',
+    steps: [
+      { step: 'Ground in schemas', status: 'completed' },
+      { step: 'Write failing tests', status: 'active' },
+      { step: 'Optional cleanup', status: 'completed' },
+      { step: 'Broken step', status: 'failed' },
+      { step: 'Verify live', status: 'pending' },
+    ],
+  });
+  const presentation = deltaPresentationSchema.parse(classified.presentation);
+  assert.equal(presentation.suppress, true);
+  assert.equal(presentation.icon.glyph, 'ListTodo');
+  assert.equal(presentation.title, 'Write failing tests');
+
+  // Structural inference works when title is absent, and ignores unrelated steps arrays.
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { steps: [{ title: 'Step A', status: 'pending' }] },
+    }),
+    'update_steps',
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { steps: [1, 2, 3] },
+    }),
+    null,
+    'non-step arrays must not trigger update_steps inference',
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { steps: [{ title: 'No status field' }] },
+    }),
+    null,
+    'step objects without valid status must not trigger structural update_steps inference',
+  );
+
+  // JSON-encoded steps string and empty initial tool_call still produce valid planSteps shape.
+  const jsonStringEvent = classifyToolCall({
+    toolCallId: 'plan_2',
+    sessionUpdate: 'tool_call',
+    title: 'update_steps',
+    rawInput: {
+      steps: JSON.stringify([{ title: 'Ship v0.2.20', status: 'in_progress' }]),
+    },
+  });
+  assert.deepEqual(jsonStringEvent.item, {
+    type: 'planSteps',
+    steps: [{ step: 'Ship v0.2.20', status: 'active' }],
+  });
+
+  const earlyOpen = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'plan_3',
+    sessionUpdate: 'tool_call',
+    title: 'update_steps',
+    status: 'in_progress',
+    rawInput: {},
+  });
+  const settledClose = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'plan_3',
+    sessionUpdate: 'tool_call_update',
+    title: 'update_steps',
+    status: 'completed',
+    rawInput: { steps: [{ title: 'Ship v0.2.20', status: 'done' }] },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(earlyOpen.item), {
+    type: 'planSteps',
+    steps: [],
+  });
+  assert.equal(earlyOpen.item.type, settledClose.item.type, 'open and close must keep planSteps shape so BB does not emit a duplicate toolCall');
+  assert.equal(deltaPresentationSchema.parse(earlyOpen.presentation).suppress, true);
+  assert.equal(deltaPresentationSchema.parse(settledClose.presentation).suppress, true);
+});
+
+test('enter_plan_mode and exit_plan_mode render concise schema-valid tool cards', () => {
+  const enter = classifyToolCall({
+    toolCallId: 'plan_enter',
+    sessionUpdate: 'tool_call',
+    title: 'enter_plan_mode',
+    rawInput: { reason: 'Explore architecture before modifying files\nSecond line of context' },
+  });
+  assert.ok(enter);
+  assert.equal(enter.kind, 'tool_use');
+  assert.equal(enter.tool, 'enter_plan_mode');
+  const enterPres = deltaPresentationSchema.parse(enter.presentation);
+  assert.equal(enterPres.icon.glyph, 'Workflow');
+  assert.equal(enterPres.label.completed, 'Entered plan mode');
+  assert.equal(enterPres.title, 'Explore architecture before modifying files');
+  assert.match(enterPres.detail, /Second line of context/);
+
+  const exit = classifyToolCall({
+    toolCallId: 'plan_exit',
+    sessionUpdate: 'tool_call',
+    title: 'exit_plan_mode',
+    rawInput: { plan: '# Rollout Plan\n\n---\n1. Run tests\n2. Deploy' },
+  });
+  assert.ok(exit);
+  assert.equal(exit.kind, 'tool_use');
+  assert.equal(exit.tool, 'exit_plan_mode');
+  const exitPres = deltaPresentationSchema.parse(exit.presentation);
+  assert.equal(exitPres.icon.glyph, 'FileText');
+  assert.equal(exitPres.label.completed, 'Presented plan');
+  assert.equal(exitPres.title, 'Rollout Plan');
+  assert.match(exitPres.detail, /1\. Run tests/);
+  assert.ok(exitPres.detail.length <= 280);
+
+  // Long single-line enter_plan_mode reason keeps full text in detail; short one-line exit_plan_mode omits duplicate detail.
+  const longReason = 'Investigate the entire host-bridge startup lifecycle and verify rollback invariants across reconnects';
+  const enterLong = classifyToolCall({
+    toolCallId: 'plan_enter_long',
+    sessionUpdate: 'tool_call',
+    title: 'enter_plan_mode',
+    rawInput: { reason: longReason },
+  });
+  assert.equal(enterLong.presentation.title.endsWith('...'), true);
+  assert.equal(enterLong.presentation.detail, longReason);
+
+  const exitShort = classifyToolCall({
+    toolCallId: 'plan_exit_short',
+    sessionUpdate: 'tool_call',
+    title: 'exit_plan_mode',
+    rawInput: { plan: 'Ship hotfix' },
+  });
+  assert.equal(exitShort.presentation.title, 'Ship hotfix');
+  assert.equal(exitShort.presentation.detail, undefined);
+
+  // Unrelated tools with reason/plan fields must NOT be inferred as plan mode tools.
+  assert.equal(inferAntigravityToolName({ rawInput: { reason: 'timeout' } }), null);
+  assert.equal(inferAntigravityToolName({ rawInput: { plan: 'pro' } }), null);
+});
+
+test('call_mcp_tool maps to native BB tool cards instead of command executions', () => {
+  assert.ok(CANONICAL_ANTIGRAVITY_TOOLS.has('call_mcp_tool'));
+  assert.equal(mapAntigravityToolKind('call_mcp_tool', 'execute'), 'execute');
+  assert.equal(mapAntigravityToolKind('call_mcp_tool'), 'other');
+
+  const wireEvent = {
+    toolCallId: 'mcp_1',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'in_progress',
+    title: 'MCP Tool ping_demo',
+    rawInput: {
+      ServerName: 'demo-srv',
+      ToolName: 'ping_demo',
+      Arguments: { msg: 'hello' },
+    },
+  };
+  assert.deepEqual(toolIdentity(wireEvent), { name: 'call_mcp_tool', kind: 'execute' });
+  assert.deepEqual(
+    toolIdentity({ toolCallId: 'mcp_1', sessionUpdate: 'tool_call_update', name: 'call_mcp_tool', status: 'completed' }),
+    { name: 'call_mcp_tool' },
+    'kind-less call_mcp_tool updates must not stamp kind "other" onto an open call during merge',
+  );
+  const classified = classifyToolCall(wireEvent);
+  assert.ok(classified, 'call_mcp_tool must be classified');
+  assert.equal(classified.kind, 'tool_use');
+  assert.equal(classified.tool, 'ping_demo');
+  assert.deepEqual(deltaItemShapeSchema.parse(classified.item), {
+    type: 'tool',
+    server: 'demo-srv',
+    tool: 'ping_demo',
+    args: { msg: 'hello' },
+  });
+  const pres = deltaPresentationSchema.parse(classified.presentation);
+  assert.equal(pres.icon.glyph, 'Toolbox');
+  assert.deepEqual(pres.label, { pending: 'Calling MCP tool', completed: 'Called MCP tool' });
+  assert.equal(pres.title, 'demo-srv / ping_demo');
+
+  // JSON-encoded Arguments string unwraps cleanly; malformed JSON falls back to the raw string.
+  const jsonArgs = classifyToolCall({
+    toolCallId: 'mcp_2',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool thread_history_search',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'thread_history_search',
+      Arguments: '{"query":"test","limit":1}',
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(jsonArgs.item), {
+    type: 'tool',
+    server: 'bb-bridge',
+    tool: 'thread_history_search',
+    args: { query: 'test', limit: 1 },
+  });
+  assert.equal(deltaPresentationSchema.parse(jsonArgs.presentation).title, 'bb-bridge / thread_history_search');
+
+  const malformedArgs = classifyToolCall({
+    toolCallId: 'mcp_3',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'demo-srv',
+      ToolName: 'raw_tool',
+      Arguments: '{not-json',
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(malformedArgs.item), {
+    type: 'tool',
+    server: 'demo-srv',
+    tool: 'raw_tool',
+    args: '{not-json',
+  });
+
+  // Missing Arguments omits args; empty Arguments preserves {}.
+  const noArgs = classifyToolCall({
+    toolCallId: 'mcp_4',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: { ServerName: 'vitals', ToolName: 'system_status' },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(noArgs.item), {
+    type: 'tool',
+    server: 'vitals',
+    tool: 'system_status',
+  });
+  const emptyArgs = classifyToolCall({
+    toolCallId: 'mcp_5',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: { ServerName: 'vitals', ToolName: 'system_status', Arguments: {} },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(emptyArgs.item), {
+    type: 'tool',
+    server: 'vitals',
+    tool: 'system_status',
+    args: {},
+  });
+
+  // Early partial open before rawInput arrives and bare fallback keep type: "tool" without redundant title.
+  const partialOpen = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'mcp_6',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool ping_demo',
+    status: 'in_progress',
+    rawInput: {},
+  });
+  const settledClose = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'mcp_6',
+    sessionUpdate: 'tool_call_update',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool ping_demo',
+    status: 'completed',
+    rawInput: { ServerName: 'demo-srv', ToolName: 'ping_demo', Arguments: { msg: 'hi' } },
+  });
+  assert.equal(partialOpen.item.type, 'tool');
+  assert.equal(settledClose.item.type, 'tool');
+  assert.equal(deltaPresentationSchema.parse(partialOpen.presentation).title, 'ping_demo');
+  assert.equal(deltaPresentationSchema.parse(settledClose.presentation).title, 'demo-srv / ping_demo');
+
+  const bare = classifyToolCall({
+    toolCallId: 'mcp_7',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'call_mcp_tool',
+    rawInput: {},
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(bare.item), {
+    type: 'tool',
+    tool: 'call_mcp_tool',
+  });
+  assert.equal(deltaPresentationSchema.parse(bare.presentation).title, undefined);
+
+  // Overlong or multiline server/tool names stay single-line and bounded.
+  const longName = classifyToolCall({
+    toolCallId: 'mcp_8',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: {
+      ServerName: 'server\nwith\tbreaks',
+      ToolName: 'x'.repeat(200),
+    },
+  });
+  const longPres = deltaPresentationSchema.parse(longName.presentation);
+  assert.ok(longPres.title.length <= 160);
+  assert.equal(/\r|\n/.test(longPres.title), false);
+  assert.equal(longPres.title.endsWith('...'), true);
+
+  // Structural inference handles unnamed lazy events, never hijacks explicit other tool names or title-only events.
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { ServerName: 'github', ToolName: 'list_issues', Arguments: {} },
+    }),
+    'call_mcp_tool',
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      name: 'mcp_github_list_issues',
+      rawInput: { ServerName: 'prod', ToolName: 'lint' },
+    }),
+    null,
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      kind: 'execute',
+      title: 'MCP Tool ping_demo',
+    }),
+    null,
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      name: 'run_command',
+      kind: 'execute',
+      rawInput: { CommandLine: 'echo MCP Tool', ServerName: 's', ToolName: 't' },
+    }),
+    'run_command',
+  );
+
+  // Inline image data URLs are scrubbed and oversized Arguments payloads are bounded to 64K.
+  const scrubbed = classifyToolCall({
+    toolCallId: 'mcp_9',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: {
+      ServerName: 'paper',
+      ToolName: 'upload',
+      Arguments: { nested: [{ img: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' }] },
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(scrubbed.item).args, {
+    nested: [{ img: '[image]' }],
+  });
+
+  const oversized = classifyToolCall({
+    toolCallId: 'mcp_10',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: {
+      ServerName: 'paper',
+      ToolName: 'write_html',
+      Arguments: { html: 'a'.repeat(100_000) },
+    },
+  });
+  const oversizedArgs = deltaItemShapeSchema.parse(oversized.item).args;
+  assert.equal(typeof oversizedArgs?.truncated, 'string');
+  assert.ok(oversizedArgs.truncated.length < 66_000);
+  assert.match(oversizedArgs.truncated, /more characters truncated/);
+
+  // Failed call_mcp_tool populates item.error cleanly.
+  const failed = classifyToolCall({
+    toolCallId: 'mcp_11',
+    sessionUpdate: 'tool_call_update',
+    name: 'call_mcp_tool',
+    status: 'failed',
+    rawInput: { ServerName: 'demo-srv', ToolName: 'ping_demo', Arguments: { msg: 'bad' } },
+    content: [{ type: 'content', content: { type: 'text', text: 'MCP server timed out' } }],
+  });
+  assert.equal(deltaItemShapeSchema.parse(failed.item).error, 'MCP server timed out');
 });

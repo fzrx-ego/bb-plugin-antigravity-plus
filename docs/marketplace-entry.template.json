@@ -1,12 +1,13 @@
 {
   "id": "antigravity-plus",
   "displayName": "Antigravity Provider +",
-  "description": "Upgrade BB's Antigravity ACP setup with 5h/7d quotas, Auto, /plan, question cards, forking, /compact, reasoning, and a live /swarm board.",
+  "description": "Upgrade built-in Antigravity ACP into a full native provider with 5h/7d quotas, Auto and /plan, thread forking, and a live /swarm board.",
   "icon": {
     "url": "./icons/antigravity-plus-be3178dd.svg"
   },
   "screenshots": [
     "./screenshots/antigravity-plus/thread-workflow.png",
+    "./screenshots/antigravity-plus/live-checklist.png",
     "./screenshots/antigravity-plus/usage.png",
     "./screenshots/antigravity-plus/swarm-board.png",
     "./screenshots/antigravity-plus/settings.png"

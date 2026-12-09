@@ -3,11 +3,17 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createQuotaLimitTracker, parseQuotaNotice } from '../quota-limit.ts';
+import {
+  createQuotaLimitTracker,
+  parseQuotaNotice,
+  parseTerminalNotice,
+  parseUnavailableNotice,
+} from '../quota-limit.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
 const agentFixture = fileURLToPath(new URL('./fake-acp.mjs', import.meta.url));
 const NOTICE = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h53m16s.\n';
+const UNAVAILABLE_503 = '\n⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)\n';
 const RESET_MS = ((2 * 60 + 53) * 60 + 16) * 1000;
 
 test('parseQuotaNotice reads agy quota notices and their reset time', () => {
@@ -40,6 +46,93 @@ test('parseQuotaNotice reads agy quota notices and their reset time', () => {
   ]) {
     assert.equal(parseQuotaNotice(text, 0), null, text);
   }
+});
+
+test('parseUnavailableNotice reads agy transient 5xx notices and ignores 4xx and prose', () => {
+  assert.deepEqual(parseUnavailableNotice(UNAVAILABLE_503), {
+    message: UNAVAILABLE_503.trim(),
+    httpStatusCode: 503,
+    providerCode: 'service_unavailable',
+  });
+  for (const [input, httpStatusCode, providerCode] of [
+    ['⚠ INTERNAL (code 500): Internal error encountered.', 500, 'server_error'],
+    ['⚠ BAD_GATEWAY (code 502): upstream connect error.', 502, 'bad_gateway'],
+    ['⚠ DEADLINE_EXCEEDED (code 504): Request timed out.', 504, 'deadline_exceeded'],
+    ['⚠️ SERVICE_UNAVAILABLE (code 503): backend unavailable.', 503, 'service_unavailable'],
+    ['⚠ Our servers are experiencing high traffic right now, please try again in a minute. (HTTP 503)', 503, 'service_unavailable'],
+    ['⚠ Gateway timeout (HTTP/2 504).', 504, 'deadline_exceeded'],
+    ['⚠ Internal server error (status 500).', 500, 'server_error'],
+    ['⚠ INTERNAL (code 500): Internal error.\nRequest ID: abc', 500, 'server_error'],
+  ]) {
+    assert.deepEqual(parseUnavailableNotice(input), {
+      message: input.trim(),
+      httpStatusCode,
+      providerCode,
+    }, input);
+  }
+  for (const ignored of [
+    '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.',
+    '⚠ NOT_FOUND (code 404): Requested entity was not found.',
+    '⚠ UNAUTHENTICATED (code 401): Invalid credentials.',
+    '⚠ PERMISSION_DENIED (code 403): Access denied.',
+    '⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded.',
+    '⚠ UNAVAILABLE (code 400): bad request.',
+    '⚠ UNAVAILABLE (code 501): not implemented.',
+    '⚠ INTERNAL (code 429): rate limited.',
+    '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found',
+    '⚠ Build failed with exit code 500.',
+    '⚠ High traffic test failed with exit code 503.',
+    '⚠ High traffic test failed with exit status 503.',
+    '⚠ High traffic worker exited with code 503.',
+    '⚠ High traffic worker exited with status 503.',
+    '⚠ Our server build log: error code 503 observed in test fixture.',
+    '⚠ Local dev server returned HTTP 503 on /health.',
+    '⚠ Service unavailable: port 5000 failed.',
+    '⚠ Service unavailable (code 5030).',
+    '⚠ Warning: request failed.\nUpstream returned UNAVAILABLE (code 503).',
+    'Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)',
+    `⚠ UNAVAILABLE (code 503): ${'x'.repeat(600)}`,
+    '',
+  ]) {
+    assert.equal(parseUnavailableNotice(ignored), null, ignored);
+  }
+});
+
+test('parseTerminalNotice discriminates quota notices ahead of unavailable notices', () => {
+  assert.deepEqual(parseTerminalNotice(NOTICE, 1_000), {
+    kind: 'quota',
+    message: NOTICE.trim(),
+    resetsAtMs: 1_000 + RESET_MS,
+  });
+  assert.deepEqual(parseTerminalNotice(UNAVAILABLE_503, 1_000), {
+    kind: 'unavailable',
+    message: UNAVAILABLE_503.trim(),
+    httpStatusCode: 503,
+    providerCode: 'service_unavailable',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ Individual quota reached (code 503). Resets in 1h.', 1_000), {
+    kind: 'quota',
+    message: '⚠ Individual quota reached (code 503). Resets in 1h.',
+    resetsAtMs: 1_000 + 3_600_000,
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ UNAVAILABLE (code 503): Failed to fetch quota limit from backend.', 1_000), {
+    kind: 'unavailable',
+    message: '⚠ UNAVAILABLE (code 503): Failed to fetch quota limit from backend.',
+    httpStatusCode: 503,
+    providerCode: 'service_unavailable',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ INTERNAL (code 500): quota service exhausted its retries.', 1_000), {
+    kind: 'unavailable',
+    message: '⚠ INTERNAL (code 500): quota service exhausted its retries.',
+    httpStatusCode: 500,
+    providerCode: 'server_error',
+  });
+  assert.deepEqual(parseTerminalNotice('⚠ Individual quota reached.', 1_000), {
+    kind: 'quota',
+    message: '⚠ Individual quota reached.',
+    resetsAtMs: null,
+  });
+  assert.equal(parseTerminalNotice('⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.', 1_000), null);
 });
 
 const text = value => ({ kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: value });
@@ -136,6 +229,66 @@ test('the tracker holds no state for idle threads, ended sessions or discarded t
   assert.equal(tracker.trackedThreadCount(), 512);
 });
 
+test('a turn that ends on a transient 5xx notice fails as internal without touching rateLimits', () => {
+  const tracker = createQuotaLimitTracker({ now: () => 5_000 });
+  const boundaryWithTurnId = { ...boundary, providerTurnId: 'turn-503' };
+  tracker.processDeltas('t', [{ kind: 'turn.open' }, text(UNAVAILABLE_503.slice(0, 18))]);
+  const out = tracker.processDeltas('t', [text(UNAVAILABLE_503.slice(18)), close, boundaryWithTurnId]);
+  assert.deepEqual(out.slice(0, 2), [text(UNAVAILABLE_503.slice(18)), close], 'preserve preceding text deltas');
+  assert.ok(!out.some(delta => delta.kind === 'provider.rateLimits'), 'do not emit rateLimits for 5xx outage');
+  assert.deepEqual(out[2], {
+    kind: 'provider.error',
+    message: UNAVAILABLE_503.trim(),
+    errorInfo: { category: 'internal', providerCode: 'service_unavailable', httpStatusCode: 503 },
+    providerTurnId: 'turn-503',
+  });
+  assert.deepEqual(out[3], {
+    ...boundaryWithTurnId,
+    status: 'failed',
+    error: { message: UNAVAILABLE_503.trim() },
+  });
+  assert.equal(tracker.trackedThreadCount(), 0, 'idle thread holds no state after 5xx turn');
+
+  const closedOnly = tracker.processDeltas('t-500', [
+    { kind: 'turn.open' },
+    { ...close, text: '⚠ INTERNAL (code 500): Internal error.' },
+    boundary,
+  ]);
+  assert.deepEqual(closedOnly.at(-2), {
+    kind: 'provider.error',
+    message: '⚠ INTERNAL (code 500): Internal error.',
+    errorInfo: { category: 'internal', providerCode: 'server_error', httpStatusCode: 500 },
+  });
+  assert.equal(closedOnly.at(-1).status, 'failed');
+
+  const followed = [
+    { kind: 'turn.open' },
+    text(UNAVAILABLE_503),
+    close,
+    { kind: 'item.open', key: { channel: 'tool' }, item: { type: 'commandExecution' } },
+    boundary,
+  ];
+  assert.equal(tracker.processDeltas('t-followed', followed), followed, 'leave 5xx text followed by tool call untouched');
+
+  tracker.processDeltas('t-interrupted', [{ kind: 'turn.open' }, text(UNAVAILABLE_503), close]);
+  const interrupted = [{ ...boundary, status: 'interrupted' }];
+  assert.equal(tracker.processDeltas('t-interrupted', interrupted), interrupted, 'leave interrupted turn untouched');
+
+  tracker.processDeltas('t-mixed', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
+  assert.equal(tracker.trackedThreadCount(), 1, 'quota block remembers thread');
+  const outageAfterQuota = tracker.processDeltas('t-mixed', [{ kind: 'turn.open' }, text(UNAVAILABLE_503), close, boundary]);
+  assert.ok(!outageAfterQuota.some(delta => delta.kind === 'provider.rateLimits'), '5xx outage leaves blocked quota snapshot untouched');
+  assert.deepEqual(outageAfterQuota.at(-2).errorInfo, {
+    category: 'internal',
+    providerCode: 'service_unavailable',
+    httpStatusCode: 503,
+  });
+  assert.equal(tracker.trackedThreadCount(), 1, 'prior quota block stays remembered through 5xx outage');
+  const recovered = tracker.processDeltas('t-mixed', [{ kind: 'turn.open' }, text('done'), close, boundary]);
+  assert.equal(recovered.at(-2).rateLimits?.status, 'allowed', 'subsequent normal turn still publishes allowed snapshot');
+  assert.equal(tracker.trackedThreadCount(), 0);
+});
+
 test('the host bridge fails agy quota turns and leaves quota prose alone', { skip: process.platform === 'win32' }, async t => {
   const { root, env } = setupFakeAgy(t, agentFixture);
   const sessionUuid = '9a6a33d2-0afa-4caa-9e67-30de71f632d5';
@@ -175,5 +328,52 @@ test('the host bridge fails agy quota turns and leaves quota prose alone', { ski
     assert.equal(prose.at(-1).kind, 'turn.boundary');
     assert.equal(prose.at(-1).status, 'completed');
     assert.equal(prose.at(-2).rateLimits?.status, 'allowed');
+  });
+});
+
+test('the host bridge fails agy transient 503 notices as internal and leaves 4xx and prose alone', { skip: process.platform === 'win32' }, async t => {
+  const { root, env } = setupFakeAgy(t, agentFixture);
+  const sessionUuid = '4b2f0b5b-7c9c-49e6-9127-79e5e51d7a22';
+  await withHost({ ...env, FAKE_ACP_SESSION_ID: sessionUuid }, async ({ call, messages, waitFor }) => {
+    const params = sessionParams(root);
+    const started = await call('thread/start', params);
+    const providerThreadId = started.result?.providerThreadId;
+    assert.equal(providerThreadId, sessionUuid, JSON.stringify(started));
+
+    async function runTurn(clientRequestId, prompt) {
+      const from = messages.length;
+      const turn = await call('turn/start', { ...params, providerThreadId, clientRequestId, input: [{ type: 'text', text: prompt }] });
+      assert.ok(turn.result, JSON.stringify(turn));
+      await waitFor(message => messages.indexOf(message) >= from && message.params?.deltas?.some(delta => delta.kind === 'turn.boundary'));
+      return messages.slice(from).flatMap(message => message.params?.deltas ?? []);
+    }
+
+    const transcriptDir = join(root, 'home', '.gemini', 'antigravity-cli', 'brain', sessionUuid, '.system_generated', 'logs');
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(join(transcriptDir, 'transcript.jsonl'), '{"step_index":2,"type":"CHECKPOINT","status":"DONE"}\n');
+
+    const failed = await runTurn('creq_456789abcd', 'unavailable-503-test');
+    assert.ok(failed.some(delta => delta.kind === 'context.compacted'), JSON.stringify(failed));
+    assert.ok(!failed.some(delta => delta.kind === 'provider.rateLimits'), JSON.stringify(failed));
+    assert.deepEqual(failed.slice(-2).map(delta => delta.kind), ['provider.error', 'turn.boundary']);
+    const [error, end] = failed.slice(-2);
+    assert.deepEqual(error.errorInfo, {
+      category: 'internal',
+      providerCode: 'service_unavailable',
+      httpStatusCode: 503,
+    });
+    assert.equal(error.message, UNAVAILABLE_503.trim());
+    assert.equal(end.status, 'failed');
+    assert.equal(end.error?.message, UNAVAILABLE_503.trim());
+
+    const prose = await runTurn('creq_56789abcde', 'unavailable-prose-test');
+    assert.ok(!prose.some(delta => delta.kind === 'provider.error'), JSON.stringify(prose));
+    assert.equal(prose.at(-1).kind, 'turn.boundary');
+    assert.equal(prose.at(-1).status, 'completed');
+
+    const badRequest = await runTurn('creq_6789abcdef', 'non-retryable-400-test');
+    assert.ok(!badRequest.some(delta => delta.kind === 'provider.error'), JSON.stringify(badRequest));
+    assert.equal(badRequest.at(-1).kind, 'turn.boundary');
+    assert.equal(badRequest.at(-1).status, 'completed');
   });
 });

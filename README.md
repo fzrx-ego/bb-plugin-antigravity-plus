@@ -5,7 +5,7 @@
 <h1 align="center">Antigravity Provider +</h1>
 
 <p align="center">
-  Use Google Antigravity CLI in BB with built-in 5h and 7d quota tracking, reload-safe instructions, native Auto and <code>/plan</code>, question cards, thread forking, manual <code>/compact</code>, per-model reasoning, and a live <code>/swarm</code> board.
+  Upgrade BB's built-in Antigravity ACP into a full native provider with 5h/7d quotas, Auto and <code>/plan</code>, thread forking, and a live <code>/swarm</code> board.
 </p>
 
 <p align="center">
@@ -26,9 +26,9 @@
 
 ---
 
-**Antigravity Provider +** (`antigravity-plus`) runs on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, adding native BB workflow controls and built-in quota tracking beyond a manual ACP setup. No extra API keys or custom ACP JSON required.
+BB `0.51+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, and `low` through `xhigh` reasoning, then leaves out the workflow you rely on every day. You fly blind without quota meters or automatic quota and 5xx retries, instructions stop refreshing after reloads, Auto mode, `/plan`, question cards, and thread forking are unavailable, and `/swarm` prints a dead `alt+s` terminal hint.
 
-Verified on macOS (`agy 1.5.20`, BB Desktop), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`). Installs side by side under `antigravity-plus` without touching existing Antigravity threads.
+**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.27`, BB Desktop `0.51.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
 
 ## Quick install
 
@@ -41,24 +41,30 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 ## Screenshots
 
 <p align="center">
-  <img src="assets/screenshots/thread-workflow.png" width="520" alt="Antigravity Provider + thread workflow, compaction, and live model picker in BB">
+  <img src="assets/screenshots/thread-workflow.png" width="520" alt="Antigravity Provider + thread workflow with native /compact status, open model and reasoning picker, Approve for me permissions, and context usage ring in BB">
   <br>
-  <sub>Active Antigravity thread with native <code>/compact</code> status, a live model and reasoning picker, and <strong>Approve for me</strong> (Auto) permissions.</sub>
+  <sub>Active Antigravity thread with native <code>/compact</code> status, the live model and reasoning picker, <strong>Approve for me</strong> (Auto) permissions, and context window usage.</sub>
 </p>
 
 <table>
   <tr>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
+      <a href="assets/screenshots/live-checklist.png"><img src="assets/screenshots/live-checklist.png" alt="Live collapsible checklist from update_steps and flat mid-turn updates in BB"></a>
+      <br><sub><strong>Live collapsible checklists (<code>update_steps</code>)</strong></sub>
+    </td>
+    <td align="center" width="50%">
       <a href="assets/screenshots/usage.png"><img src="assets/screenshots/usage.png" alt="Built-in 5-hour and 7-day quota tracking in BB"></a>
       <br><sub><strong>5h and 7d quota tracking</strong></sub>
     </td>
-    <td align="center" width="33%">
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <a href="assets/screenshots/swarm-board.png"><img src="assets/screenshots/swarm-board.png" alt="Live Swarm board tab and composer pill in BB"></a>
       <br><sub><strong>Live <code>/swarm</code> board and pill</strong></sub>
     </td>
-    <td align="center" width="33%">
-      <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings in BB"></a>
-      <br><sub><strong>Safety and sandbox settings</strong></sub>
+    <td align="center" width="50%">
+      <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings and built-in coexistence toggle in BB"></a>
+      <br><sub><strong>Safety, sandbox, and coexistence settings</strong></sub>
     </td>
   </tr>
 </table>
@@ -67,31 +73,35 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 ## Why use this instead of BB's built-in ACP
 
-| Capability | Built-in ACP | Antigravity Provider + |
+| Capability | Built-in ACP (`0.51+`) | Antigravity Provider + |
 | :--- | :--- | :--- |
-| **Instructions across reloads** | ❌ Lost on reload | ✅ Reapplied on every load and resume |
-| **5h and 7d quota tracking** | ❌ Not shown | ✅ Built into BB's Usage dashboard |
-| **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native pass-through when CLI adds it) |
-| **Manual and auto `/compact`** | ❌ Unavailable | ✅ Native `/compact` plus **Compacted context** timeline cards |
-| **Per-model reasoning** | ⚠️ Coarse subset | ✅ Full model ladder (including `xhigh` and `max` where supported) |
-| **Work modes and BB tools** | ⚠️ Raw ACP modes, prompts on every BB tool | ✅ BB's `/plan` action, native Auto, and prompt-free `bb-bridge` tools |
-| **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
-| **Command cards and safety** | ⚠️ Raw shell strings, no escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only auto-approve |
+| **Chat, skills, and workspace `.mcp.json`** | ✅ Streaming, host model cache, `.mcp.json`, user/workspace/plugin skills | ✅ Same, plus `.gemini/antigravity-cli/skills` and custom profile paths |
+| **Per-model reasoning** | ✅ `low` through `xhigh` | ✅ Full per-model ladder including `max` where supported |
+| **5h and 7d quotas and token usage** | ❌ Not shown | ✅ BB Usage dashboard (5h above 7d) plus per-step input, prompt-cache, and output tokens |
+| **Automatic quota and 5xx retries** | ❌ Turns stop on quota limits or 5xx errors | ✅ Auto-resumes after quota resets and retries transient 5xx outages via Provider Retry |
+| **Auto mode, `/plan`, and `ask_question`** | ❌ Accept edits and Full only | ✅ Native Auto, `/plan` composer action, and `ask_question` cards |
+| **Live checklists and plan cards** | ❌ Raw JSON `update_steps` tool cards | ✅ Native collapsible checklist above the composer and readable plan-mode cards |
 | **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** panel tab, composer pill, and readable swarm cards |
-| **Background tasks and skills** | ❌ Silent until done | ✅ Live background banners across restarts, BB subagent option, user and workspace skills |
-| **CLI install and updates** | ❌ Manual CLI management | ✅ Zero-token sign-in check, **Settings -> Updates**, and one-click Install / Update |
-| **Session isolation** | ⚠️ Shared CLI worker | ✅ One worker per thread, custom profiles, plugin-reload survival, macOS BB Desktop fix |
+| **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
+| **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
+| **BB `bb-bridge` tools** | ⚠️ Prompts on `bb-bridge` calls in Accept edits and on `agy 1.5.26+` lazy `call_mcp_tool` calls | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (eager and `agy 1.5.26+` lazy `call_mcp_tool`) |
+| **Instructions across reloads** | ⚠️ Initial `session/new` prompt only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
+| **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no failure check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
+| **Command cards and safety** | ⚠️ Generic ACP cards, no sandbox-escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only approval, `--sandbox` toggle |
+| **Background tasks, subagents, turns** | ⚠️ Silent background tasks, CLI-only subagents, collapsed turns | ✅ Persistent background banners across restarts, optional BB child-thread delegation, flat completed turns, sidebar error icon |
+| **CLI sign-in, install, and updates** | ⚠️ Binary check only; manual install and updates | ✅ Zero-token sign-in check, **Settings -> Updates**, and one-click Install / Update |
+| **Isolation, telemetry, and reliability** | ⚠️ Shared `agy acp` worker, telemetry on, no profile passthrough | ✅ `--process-per-session`, `--disable-telemetry`, custom profiles with drift lock, reload-safe sessions, busy-prompt retry, denied-permission follow-up, 0-byte image guard |
 
 ## What you get
 
-### Reload-safe instructions and built-in quota tracking
+### Stop flying blind on quotas, reloads, and account switches
 
-- **Instructions that survive reloads and stay current.** Moves BB's `<system_instructions>` block into Antigravity's native system prompt channel (`_meta.antigravity.systemPrompt.append`) and refreshes current BB instructions and skills on every `thread/resume` and `thread/fork` (including older pre-proxy threads).
+- **Instructions that survive reloads and stay current.** Delivers BB instructions directly on `session/new` via Antigravity's native `_meta.antigravity.systemPrompt.append` channel (with automatic prompt-lift fallback on older CLIs) and refreshes current BB instructions and skills on every `thread/resume`, `thread/fork`, and auth reload.
 - **Built-in 5-hour and 7-day quota tracking.** Reports `Gemini` and `Claude/GPT` usage windows and reset times directly in BB's Usage dashboard through `provider/usage` and `provider-usage.v1`.
 - **Switch Google accounts without losing thread history.** After running `/logout` in `agy` and `agy acp --login` with another Google account in the same profile, the host automatically detects the `<appDataDir>/cache/acp-auth-state.json` metadata change (via `stat` only, without reading contents or credentials), invalidates the usage cache, and rebuilds already-loaded `agy acp` workers on their next turn while restoring existing conversations and pinning in-flight turns and steers. Restore failures refuse empty-session fallback. For non-ACP sign-ins or manual reloads, run `bb antigravity-plus reload-auth` (optionally `--host <id-or-name>`, inspect with `bb antigravity-plus status`).
-- **Automatic retry when a quota runs out.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time instead of finishing quietly, so BB's Provider Retry queues "Please continue." shortly after the window opens (when the reset is within its `maximumWait`, 6 hours by default).
+- **Automatic retry when a quota runs out or servers return 5xx.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time so BB's Provider Retry queues "Please continue." shortly after the window opens (within its `maximumWait`, 6 hours by default). When `agy` ends a turn with a transient `500`, `502`, `503`, or `504` server notice (such as high-traffic `UNAVAILABLE (code 503)`), the thread fails as `Provider unavailable` so Provider Retry retries on its doubling backoff starting at 1-2 minutes (up to 4 retries) without touching quota state.
 
-### Live `/swarm` board inside BB
+### Watch `/swarm` live instead of a dead `alt+s` hint
 
 In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, Antigravity Provider + renders it natively:
 
@@ -100,19 +110,20 @@ In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, An
 - **Readable swarm timeline cards.** Formats `swarm` (`title`, `add`, `kill`, `status`, `models`, `model`), `post_message`, `read_board`, and `swarm_wait` calls clearly.
 - **Works on local and remote hosts.** The host reads `<appData>/brain/<conversationId>/.system_generated/swarm/` from the session's bound profile. Older bindings fall back to the host profile until the session opens or resumes.
 
-### Thread forking and manual plus auto compaction
+### Fork and compact long threads without losing context
 
-- **Tip forking.** Branch any Antigravity thread at its latest message (`fork: "tip"`) via consistent SQLite snapshots (`VACUUM INTO`), UUID rewriting, and `brain/` directory copy, with automatic pass-through if a future CLI release advertises native `session/fork`.
-- **Manual and automatic compaction.** Wires BB's Compact action and `bb thread compact` to native `/compact` (`agy 1.5.14+`) with failure detection, and surfaces automatic compactions as **Compacted context** cards in the thread timeline.
+- **Tip forking.** Branch any Antigravity thread at its latest message (`fork: "tip"`), passing through native `session/fork` automatically on `agy 1.5.23+` and falling back to consistent SQLite snapshots (`VACUUM INTO`), UUID rewriting, and `brain/` directory copy on earlier CLI releases.
+- **Manual and automatic compaction plus per-step token/cache accounting.** Wires BB's Compact action and `bb thread compact` to native `/compact` (`agy 1.5.14+`) with failure detection, surfaces automatic compactions as **Compacted context** cards in the thread timeline, and emits BB native `usage` deltas (`inputTokens`, `cacheReadInputTokens`, `outputTokens`) from completed `PLANNER_RESPONSE` steps in `transcript.jsonl`.
+- **Native live checklists and plan cards.** Maps `update_steps` directly into BB's native `planSteps` checklist (suppressing raw JSON checklist noise in the timeline) and formats `enter_plan_mode` and `exit_plan_mode` cards cleanly.
 
-### Models, command safety, background tasks, and CLI updates
+### See what commands are doing and manage the CLI in BB
 
 - **Per-model reasoning and host-level model cache.** Discovers live models (`Gemini`, `Claude`, `GPT-OSS`) once per host (`models.scope: "host"`) and exposes each model's reasoning ladder (`low` through `max` where supported).
 - **Readable command cards and sandbox-escape guard.** Shows Antigravity's `toolSummary` as the title and displays command output once, with the exit code. The **Outside of sandbox** badge marks `BypassSandbox` calls. The `acceptEditsApproval` setting can auto-approve routine commands and keep the prompt for sandbox escapes.
 - **Live background banners and BB delegation.** Tracks backgrounded commands, timers, and subagents in BB's background task banner across restarts, with an optional `subagentsDisabled` toggle to delegate via visible BB child threads instead.
-- **User and workspace skills.** Indexes personal (`.gemini/antigravity-cli/skills`, `.gemini/skills`, `.gemini/config/skills`, `.agents/skills`) and workspace (`.agents/skills`, `.agent/skills`) skill roots in BB's picker while leaving CLI-internal prompts inside `agy`.
+- **User and workspace skills plus workspace MCP servers.** Indexes personal (`.gemini/antigravity-cli/skills`, `.gemini/skills`, `.gemini/config/skills`, `.agents/skills`) and ancestor workspace (`.agents/skills`, `.agent/skills`) skill roots, plus the skills of enabled `agy` plugins (`<geminiDir>/config/plugins`, `<appDataDir>/plugins`, workspace `.agents/plugins` and `.agent/plugins`), in BB's picker while leaving CLI-internal prompts inside `agy`, and forwards workspace `.mcp.json` servers plus expandable image read previews through BB's shared ACP bridge.
 - **Built-in CLI install, update checks, and sign-in health.** Detects missing `agy` or versions below `1.5.0`, verifies sign-in without spending tokens, guides signed-out setups to `agy acp --login`, checks for newer CLI releases in **Settings -> Updates**, and wires BB's **Install** and **Update** (`agy update`) actions.
-- **Isolated sessions and desktop reliability.** Passes `--process-per-session` and strips `ELECTRON_RUN_AS_NODE` from proxy-launched `agy` processes. BB retries prompts when the proxy reports that Antigravity's executor is still busy. The plugin forwards `BB_ANTIGRAVITY_GEMINI_DIR`, `BB_ANTIGRAVITY_APP_DATA_DIR`, `BB_AGY_ACP_PROXY`, and `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`).
+- **Isolated sessions and desktop reliability.** Passes `--process-per-session` and strips `ELECTRON_RUN_AS_NODE` from proxy-launched `agy` processes. BB retries prompts when the proxy reports that Antigravity's executor is still busy. The plugin forwards `BB_ANTIGRAVITY_GEMINI_DIR`, `BB_ANTIGRAVITY_APP_DATA_DIR`, `BB_AGY_ACP_PROXY`, and `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`; note that `agy acp` verified through `1.5.24` currently ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE` and compacts at its ~512k default, while interactive `agy` and `agy -p` honor it).
 
 ## Getting started
 
@@ -183,13 +194,13 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 - **Interactive `ask_question` cards** require `agy 1.5.18+`. BB shows choices and a free-text field in the thread and returns your answer to Antigravity.
 - **Swarm worker permissions in Accept edits mode.** Workers run inside the thread's active workspace. If a worker tries to read or write files outside the workspace in Accept edits mode, its approval prompt cannot route through the coordinator's ACP channel and will time out after 60 seconds. Keep worker targets inside the workspace or run the thread in Full access mode.
 - **Service tiers and native thread archive or rename sync** are unavailable.
-- **Side-by-side coexistence.** Registers under `antigravity-plus` with its own dialect ID and state directory (`~/.bb/plugin-data/bb-plugin-antigravity-plus`), so it does not collide with other Antigravity plugins. If you previously enabled another plugin that wrote global `PreToolUse` entries into `~/.gemini/config/hooks.json` (for example `antigravity-pool`), remove those entries so they do not intercept tool calls in `antigravity-plus` threads.
+- **Side-by-side coexistence.** Registers under `antigravity-plus` with its own dialect ID and state directory (`~/.bb/plugin-data/bb-plugin-antigravity-plus`), so it coexists cleanly with BB `0.51+`'s built-in `acp-antigravity` provider and never disables it automatically on install. When both providers are active, a one-time dismissible notice checks your open non-archived `acp-antigravity` threads and offers a one-click option to hide the built-in provider (warning first if open built-in threads would pause replies until re-enabled). You can disable or re-enable built-in Antigravity anytime from **Settings -> Installed plugins -> Antigravity Provider +** (or BB's **Settings -> Providers**). If you previously enabled another plugin that wrote global `PreToolUse` entries into `~/.gemini/config/hooks.json` (for example `antigravity-pool`), remove those entries so they do not intercept tool calls in `antigravity-plus` threads.
 
 | Problem | What to check |
 | :--- | :--- |
 | `agy` is missing or older than `1.5.0` | Click **Install** or **Update** in BB's provider panel, or run `agy update` on the host. |
 | Sign-in missing or expired | Run `agy acp --login` on the agent host, then retry. |
-| A quota notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips resets beyond its `maximumWait` setting (6 hours by default) and notices without a reset time. |
+| A quota or 5xx notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips quota resets beyond its `maximumWait` setting (6 hours by default), quota notices without a reset time, and threads that already exhausted 4 retries. Non-retryable `4xx` notices finish normally instead of failing into Provider Retry. |
 | Switched accounts via interactive `/login` | Run `bb antigravity-plus reload-auth` (or re-run `agy acp --login`) so loaded workers and usage caches pick up the new account. |
 | `Cannot find module .../plugin-host-artifacts/antigravity-plus/.../host.mjs` after a plugin upgrade | Threads started on `v0.2.11` or earlier (or left idle for over 30 days on an older build) can still point at an artifact directory BB removed on upgrade. Stop and resume the affected thread (`bb thread stop <thread-id>`, then send a message) or restart BB to move it onto the reload-safe `v0.2.12+` bridge. Conversation history stays intact. |
 | Need to isolate proxy behavior | Set `BB_AGY_ACP_PROXY=0` to connect directly to `agy acp` and compare. |
@@ -204,7 +215,7 @@ BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy ->
                                          \-> Host RPCs (readSwarmBoard, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
-The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, busy-prompt retries, and one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently.
+On BB `0.51+`, `dialect.ts` sends initial `session/new` system prompts directly over `_meta.antigravity.systemPrompt.append`, and on `agy 1.5.23+` tip forking passes through native `session/fork`. The ACP proxy runs inside the plugin's host module to capture and refresh instructions across resumes and forks, provide prompt-lift and SQLite fork fallbacks on older hosts or CLIs, detect `/compact` failures, retry busy prompts, and send one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting.
 
 ### Local development checks
 
@@ -225,11 +236,6 @@ CI runs the tests with an isolated home and checks that they never create `.bb` 
 
 </details>
 
-## Credits and license
+## License
 
 Licensed under the [MIT License](LICENSE). Independent of Google and BB. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening issues or pull requests.
-
-Community fork of [ols-md/bb-plugin-antigravity](https://github.com/ols-md/bb-plugin-antigravity) by `dionis-d`, incorporating upstream community contributions from:
-
-- `AdzeB` ([PR #27](https://github.com/ols-md/bb-plugin-antigravity/pull/27) profile directory env forwarding, [PR #28](https://github.com/ols-md/bb-plugin-antigravity/pull/28) `xhigh` and `max` reasoning levels)
-- `mturilin` ([Issue #29](https://github.com/ols-md/bb-plugin-antigravity/issues/29) ACP proxy for native system prompts, tip forking, manual compaction, and outdated CLI diagnostics)

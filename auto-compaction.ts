@@ -1,3 +1,8 @@
+import {
+  addTokenUsage,
+  ZERO_TOKEN_USAGE,
+  type ThreadEventTokenUsageBreakdown,
+} from "@get-bb/plugin-sdk/provider-bridge";
 import { BoundedSet } from "./runtime-primitives.ts";
 import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
@@ -24,6 +29,11 @@ export interface AutoCompactionCheckpoint {
   summaryTokens: number | null;
 }
 
+interface PlannerUsageStep {
+  stepIndex: number;
+  usage: ThreadEventTokenUsageBreakdown;
+}
+
 export interface AutoCompactionTrackerOptions {
   /** Bounded maximum bytes read from transcript.jsonl per incremental scan. */
   maxReadBytes?: number;
@@ -40,6 +50,9 @@ interface ThreadCompactionState {
   offset: number;
   manual: ManualCompaction | null;
   seenSteps: Set<number>;
+  seenUsageSteps: Set<number>;
+  usageTotal: ThreadEventTokenUsageBreakdown;
+  modelContextWindow: number | null;
 }
 
 interface ManualCompaction {
@@ -137,6 +150,84 @@ function parseCheckpointLine(line: string): AutoCompactionCheckpoint | null {
   };
 }
 
+function parseNonNegativeTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : null;
+}
+
+function parsePlannerUsageLine(line: string): PlannerUsageStep | null {
+  if (!line.includes('"PLANNER_RESPONSE"')) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const entry = parsed as Record<string, unknown>;
+  if (entry.type !== "PLANNER_RESPONSE" || entry.status !== "DONE") return null;
+  const stepIndex = typeof entry.step_index === "number" && Number.isInteger(entry.step_index) && entry.step_index >= 0
+    ? entry.step_index
+    : null;
+  if (stepIndex === null) return null;
+
+  const inputTokens = parseNonNegativeTokenCount(entry.input_tokens) ?? 0;
+  const reportedCacheRead = parseNonNegativeTokenCount(entry.cache_read_tokens);
+  const cachedInputTokens = reportedCacheRead ?? 0;
+  const outputTokens = parseNonNegativeTokenCount(entry.output_tokens) ?? 0;
+  const totalTokens = inputTokens + cachedInputTokens + outputTokens;
+  if (totalTokens <= 0) return null;
+
+  return {
+    stepIndex,
+    usage: {
+      totalTokens,
+      inputTokens,
+      cachedInputTokens,
+      ...(reportedCacheRead === null ? {} : { cacheReadInputTokens: reportedCacheRead }),
+      outputTokens,
+      reasoningOutputTokens: 0,
+    },
+  };
+}
+
+function validContextWindowSize(delta: Record<string, unknown> | null | undefined): number | null {
+  return delta?.kind === "contextWindow" &&
+    typeof delta.size === "number" &&
+    Number.isFinite(delta.size) &&
+    delta.size > 0
+    ? delta.size
+    : null;
+}
+
+function insertBeforeTurnBoundary(
+  deltas: Record<string, any>[],
+  additions: Record<string, unknown>[],
+): Record<string, any>[] {
+  if (additions.length === 0) return deltas;
+  const boundaryIdx = deltas.findIndex(delta => delta?.kind === "turn.boundary");
+  if (boundaryIdx < 0) return [...deltas, ...additions];
+  return [...deltas.slice(0, boundaryIdx), ...additions, ...deltas.slice(boundaryIdx)];
+}
+
+function validUsedTokens(delta: Record<string, unknown> | null | undefined): number | null {
+  return delta?.kind === "contextWindow" &&
+    typeof delta.used === "number" &&
+    Number.isFinite(delta.used) &&
+    delta.used >= 0
+    ? delta.used
+    : null;
+}
+
+function isPreCompactionContextWindow(
+  delta: Record<string, unknown> | null | undefined,
+  beforeTokens: number | null,
+): boolean {
+  const used = validUsedTokens(delta);
+  return beforeTokens !== null && used !== null && used >= beforeTokens;
+}
+
 function buildAutoCompactionDeltas(
   checkpoint: AutoCompactionCheckpoint,
   postUsedTokens: number | null,
@@ -193,6 +284,9 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
         offset: 0,
         manual: null,
         seenSteps: new BoundedSet<number>(MAX_SEEN_STEPS),
+        seenUsageSteps: new BoundedSet<number>(MAX_SEEN_STEPS),
+        usageTotal: ZERO_TOKEN_USAGE,
+        modelContextWindow: null,
       };
       threads.set(threadId, state);
     } else if (appDataDir) {
@@ -201,14 +295,37 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     return state;
   }
 
+  function resetUsageState(state: ThreadCompactionState): void {
+    state.usageTotal = ZERO_TOKEN_USAGE;
+    state.seenUsageSteps.clear();
+  }
+
   function bindProviderThread(state: ThreadCompactionState, providerThreadId: string): void {
     if (!UUID_PATTERN.test(providerThreadId)) return;
     if (state.providerThreadId === providerThreadId && state.transcriptPath) return;
     state.providerThreadId = providerThreadId;
     state.transcriptPath = resolveTranscriptPath(providerThreadId, state.appDataDir);
-    // Baseline at current file size so resuming a thread never replays historical checkpoints.
+    // Baseline at current file size so resuming a thread never replays historical checkpoints or usage.
     state.offset = fileSizeOrZero(state.transcriptPath);
     state.seenSteps.clear();
+    resetUsageState(state);
+  }
+
+  function buildUsageDeltas(
+    state: ThreadCompactionState,
+    steps: readonly PlannerUsageStep[],
+  ): Record<string, unknown>[] {
+    const out: Record<string, unknown>[] = [];
+    for (const step of steps) {
+      state.usageTotal = addTokenUsage(state.usageTotal, step.usage);
+      out.push({
+        kind: "usage",
+        total: state.usageTotal,
+        last: step.usage,
+        modelContextWindow: state.modelContextWindow,
+      });
+    }
+    return out;
   }
 
   function beginManualCompaction(state: ThreadCompactionState, open: Record<string, any> | null): void {
@@ -216,9 +333,13 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     state.manual = { open, checkpoint: undefined, postUsedTokens: null };
   }
 
-  function scanNewCheckpoints(state: ThreadCompactionState): AutoCompactionCheckpoint[] {
+  function scanTranscriptUpdates(state: ThreadCompactionState): {
+    checkpoints: AutoCompactionCheckpoint[];
+    usageSteps: PlannerUsageStep[];
+  } {
+    const empty = { checkpoints: [], usageSteps: [] };
     const transcriptPath = state.transcriptPath;
-    if (!transcriptPath || !existsSync(transcriptPath)) return [];
+    if (!transcriptPath || !existsSync(transcriptPath)) return empty;
 
     let fd: number | null = null;
     try {
@@ -226,9 +347,9 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
       const size = fstatSync(fd).size;
       if (size < state.offset) {
         state.offset = size;
-        return [];
+        return empty;
       }
-      if (size <= state.offset) return [];
+      if (size <= state.offset) return empty;
 
       let startOffset = state.offset;
       let droppedLeadingPartial = false;
@@ -240,14 +361,14 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
       const length = size - startOffset;
       const buf = Buffer.allocUnsafe(length);
       const bytesRead = readSync(fd, buf, 0, length, startOffset);
-      if (bytesRead <= 0) return [];
+      if (bytesRead <= 0) return empty;
 
       const slice = buf.subarray(0, bytesRead);
       const lastNewline = slice.lastIndexOf(0x0a);
       if (lastNewline === -1) {
         // Incomplete trailing line only: keep offset unless we skipped past an oversized single line.
         if (droppedLeadingPartial) state.offset = startOffset + bytesRead;
-        return [];
+        return empty;
       }
 
       const completeChunk = slice.subarray(0, lastNewline);
@@ -257,16 +378,25 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
       const lines = text.split(/\r?\n/);
       const startIndex = droppedLeadingPartial && startOffset > 0 ? 1 : 0;
 
-      const found: AutoCompactionCheckpoint[] = [];
+      const checkpoints: AutoCompactionCheckpoint[] = [];
+      const usageSteps: PlannerUsageStep[] = [];
       for (let i = startIndex; i < lines.length; i++) {
-        const checkpoint = parseCheckpointLine(lines[i] ?? "");
-        if (!checkpoint || state.seenSteps.has(checkpoint.stepIndex)) continue;
-        state.seenSteps.add(checkpoint.stepIndex);
-        found.push(checkpoint);
+        const rawLine = lines[i] ?? "";
+        const checkpoint = parseCheckpointLine(rawLine);
+        if (checkpoint && !state.seenSteps.has(checkpoint.stepIndex)) {
+          state.seenSteps.add(checkpoint.stepIndex);
+          checkpoints.push(checkpoint);
+          continue;
+        }
+        const usageStep = parsePlannerUsageLine(rawLine);
+        if (usageStep && !state.seenUsageSteps.has(usageStep.stepIndex)) {
+          state.seenUsageSteps.add(usageStep.stepIndex);
+          usageSteps.push(usageStep);
+        }
       }
-      return found;
+      return { checkpoints, usageSteps };
     } catch {
-      return [];
+      return empty;
     } finally {
       if (fd !== null) {
         try { closeSync(fd); } catch { /* ignore */ }
@@ -347,6 +477,7 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     let hasBridgeCompacted = false;
     let turnBoundary: Record<string, any> | undefined;
     let postUsedTokens: number | null = null;
+    let observedContextWindowSize: number | null = null;
     let manualClose: Record<string, any> | undefined;
 
     for (const delta of deltas) {
@@ -363,13 +494,20 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
         }
       } else if (delta.kind === "item.close" && state?.manual?.open) {
         if (compactionItemKey(delta) === compactionItemKey(state.manual.open)) manualClose = delta;
+      } else if (delta.kind === "session.reset") {
+        if (state) {
+          resetUsageState(state);
+          state.modelContextWindow = null;
+        }
+        observedContextWindowSize = null;
       } else if (delta.kind === "context.compacted") {
         hasBridgeCompacted = true;
       } else if (delta.kind === "contextWindow") {
         hasTriggerDelta = true;
-        if (typeof delta.used === "number" && Number.isFinite(delta.used) && delta.used >= 0) {
-          postUsedTokens = delta.used;
-        }
+        const used = validUsedTokens(delta);
+        if (used !== null) postUsedTokens = used;
+        const size = validContextWindowSize(delta);
+        if (size !== null) observedContextWindowSize = size;
       } else if (delta.kind === "turn.boundary") {
         hasTriggerDelta = true;
         turnBoundary = delta;
@@ -377,12 +515,13 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     }
 
     if (!state) return false;
+    if (observedContextWindowSize !== null) state.modelContextWindow = observedContextWindowSize;
 
     const manual = state.manual;
     if (manual) {
-      let addedClose = false;
+      let modified = false;
       if (!manualClose && manual.open && turnBoundary) {
-        // SDK 0.6.157 opens the compaction channel but can finish without an explicit close.
+        // SDK 0.6.216 opens the compaction channel but can finish without an explicit close.
         const { key, item, presentation } = manual.open;
         const status = turnBoundary.status === "completed"
           ? (hasBridgeCompacted ? "completed" : "interrupted")
@@ -390,42 +529,95 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
         manualClose = { kind: "item.close", key, item, presentation, status };
         const compactedIndex = deltas.findIndex(delta => delta?.kind === "context.compacted");
         deltas.splice(compactedIndex >= 0 ? compactedIndex : deltas.indexOf(turnBoundary), 0, manualClose);
-        addedClose = true;
+        modified = true;
       }
       if (postUsedTokens !== null) manual.postUsedTokens = postUsedTokens;
+      let usageDeltas: Record<string, unknown>[] = [];
       if (hasTriggerDelta || manualClose || hasBridgeCompacted) {
-        manual.checkpoint = scanNewCheckpoints(state).at(-1) ?? manual.checkpoint;
+        const updates = scanTranscriptUpdates(state);
+        manual.checkpoint = updates.checkpoints.at(-1) ?? manual.checkpoint;
+        usageDeltas = buildUsageDeltas(state, updates.usageSteps);
       }
       if (manualClose || turnBoundary || (manual.open === null && hasBridgeCompacted)) state.manual = null;
-      if (manualClose?.status !== "completed" || !state.transcriptPath) return addedClose;
-      if (manual.checkpoint) {
-        const detail = formatCompactionDetail(manual.checkpoint, manual.postUsedTokens);
-        if (detail === undefined) return addedClose;
-        manualClose.presentation = { ...manualClose.presentation, detail };
-        return true;
+      if (manualClose?.status === "completed" && state.transcriptPath) {
+        if (manual.checkpoint) {
+          const detail = formatCompactionDetail(manual.checkpoint, manual.postUsedTokens);
+          if (detail !== undefined) {
+            manualClose.presentation = { ...manualClose.presentation, detail };
+            modified = true;
+          }
+        } else {
+          manualClose.status = "failed";
+          manualClose.presentation = { ...manualClose.presentation, detail: MISSING_CHECKPOINT };
+          params.deltas = deltas.filter(delta => delta?.kind !== "context.compacted").map(delta =>
+            delta?.kind === "turn.boundary" && delta.status === "completed"
+              ? { ...delta, status: "failed", error: { message: MISSING_CHECKPOINT } }
+              : delta,
+          );
+          modified = true;
+        }
       }
-      manualClose.status = "failed";
-      manualClose.presentation = { ...manualClose.presentation, detail: MISSING_CHECKPOINT };
-      params.deltas = deltas.filter(delta => delta?.kind !== "context.compacted").map(delta =>
-        delta?.kind === "turn.boundary" && delta.status === "completed"
-          ? { ...delta, status: "failed", error: { message: MISSING_CHECKPOINT } }
-          : delta,
-      );
-      return true;
+      if (usageDeltas.length > 0) {
+        params.deltas = insertBeforeTurnBoundary(params.deltas, usageDeltas);
+        modified = true;
+      }
+      return modified;
     }
 
     if (hasBridgeCompacted) {
-      scanNewCheckpoints(state);
-      return false;
+      const updates = scanTranscriptUpdates(state);
+      const usageDeltas = buildUsageDeltas(state, updates.usageSteps);
+      if (usageDeltas.length === 0) return false;
+      params.deltas = insertBeforeTurnBoundary(deltas, usageDeltas);
+      return true;
     }
 
     if (!hasTriggerDelta || !state.transcriptPath) return false;
 
-    const checkpoints = scanNewCheckpoints(state);
-    if (checkpoints.length === 0) return false;
+    const { checkpoints, usageSteps } = scanTranscriptUpdates(state);
+    if (checkpoints.length === 0 && usageSteps.length === 0) return false;
 
-    const injected = checkpoints.flatMap(cp => buildAutoCompactionDeltas(cp, postUsedTokens));
-    params.deltas = [...injected, ...deltas];
+    if (checkpoints.length === 0) {
+      const usageDeltas = buildUsageDeltas(state, usageSteps);
+      params.deltas = insertBeforeTurnBoundary(deltas, usageDeltas);
+      return true;
+    }
+
+    // agy can emit the CHECKPOINT step's own pre-summary usage_update right when the
+    // checkpoint lands; keep those deltas ahead of context.compacted so post-compaction
+    // readers never mistake pre-summary usage for fresh post-compaction context.
+    const latestCheckpoint = checkpoints.at(-1);
+    const latestBeforeTokens = latestCheckpoint?.beforeTokens ?? null;
+    const latestCheckpointStep = latestCheckpoint?.stepIndex ?? -1;
+    const preCompactionDeltas: Record<string, any>[] = [];
+    const postCompactionDeltas: Record<string, any>[] = [];
+    let postCompactionUsedTokens: number | null = null;
+    for (const delta of deltas) {
+      if (isPreCompactionContextWindow(delta, latestBeforeTokens)) {
+        preCompactionDeltas.push(delta);
+      } else {
+        postCompactionDeltas.push(delta);
+        const used = validUsedTokens(delta);
+        if (used !== null) postCompactionUsedTokens = used;
+      }
+    }
+
+    const preUsageDeltas = buildUsageDeltas(
+      state,
+      usageSteps.filter(step => step.stepIndex <= latestCheckpointStep),
+    );
+    const postUsageDeltas = buildUsageDeltas(
+      state,
+      usageSteps.filter(step => step.stepIndex > latestCheckpointStep),
+    );
+
+    const injected = checkpoints.flatMap(cp => buildAutoCompactionDeltas(cp, postCompactionUsedTokens));
+    params.deltas = [
+      ...preCompactionDeltas,
+      ...preUsageDeltas,
+      ...injected,
+      ...insertBeforeTurnBoundary(postCompactionDeltas, postUsageDeltas),
+    ];
     return true;
   }
 

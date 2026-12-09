@@ -11,10 +11,23 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (m.method === 'session/prompt') {
     promptId = m.id;
     const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map(p => p.text || '').join('\n') : '';
-    if (promptText.includes('quota-limit-test') || promptText.includes('quota-prose-test')) {
-      const notice = promptText.includes('quota-prose-test')
-        ? 'Quota for Gemini is at 98%, it resets in 2h. Continuing.'
-        : '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h53m16s.\n';
+    if (
+      promptText.includes('quota-limit-test') ||
+      promptText.includes('quota-prose-test') ||
+      promptText.includes('unavailable-503-test') ||
+      promptText.includes('unavailable-prose-test') ||
+      promptText.includes('non-retryable-400-test')
+    ) {
+      let notice = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h53m16s.\n';
+      if (promptText.includes('quota-prose-test')) {
+        notice = 'Quota for Gemini is at 98%, it resets in 2h. Continuing.';
+      } else if (promptText.includes('unavailable-503-test')) {
+        notice = '\n⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)\n';
+      } else if (promptText.includes('unavailable-prose-test')) {
+        notice = 'Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)';
+      } else if (promptText.includes('non-retryable-400-test')) {
+        notice = '\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n';
+      }
       for (const text of [notice.slice(0, 12), notice.slice(12)]) {
         send({
           jsonrpc: '2.0', method: 'session/update',
