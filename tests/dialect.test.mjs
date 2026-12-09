@@ -1117,3 +1117,231 @@ test('enter_plan_mode and exit_plan_mode render concise schema-valid tool cards'
   assert.equal(inferAntigravityToolName({ rawInput: { reason: 'timeout' } }), null);
   assert.equal(inferAntigravityToolName({ rawInput: { plan: 'pro' } }), null);
 });
+
+test('call_mcp_tool maps to native BB tool cards instead of command executions', () => {
+  assert.ok(CANONICAL_ANTIGRAVITY_TOOLS.has('call_mcp_tool'));
+  assert.equal(mapAntigravityToolKind('call_mcp_tool', 'execute'), 'execute');
+  assert.equal(mapAntigravityToolKind('call_mcp_tool'), 'other');
+
+  const wireEvent = {
+    toolCallId: 'mcp_1',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'in_progress',
+    title: 'MCP Tool ping_demo',
+    rawInput: {
+      ServerName: 'demo-srv',
+      ToolName: 'ping_demo',
+      Arguments: { msg: 'hello' },
+    },
+  };
+  assert.deepEqual(toolIdentity(wireEvent), { name: 'call_mcp_tool', kind: 'execute' });
+  assert.deepEqual(
+    toolIdentity({ toolCallId: 'mcp_1', sessionUpdate: 'tool_call_update', name: 'call_mcp_tool', status: 'completed' }),
+    { name: 'call_mcp_tool' },
+    'kind-less call_mcp_tool updates must not stamp kind "other" onto an open call during merge',
+  );
+  const classified = classifyToolCall(wireEvent);
+  assert.ok(classified, 'call_mcp_tool must be classified');
+  assert.equal(classified.kind, 'tool_use');
+  assert.equal(classified.tool, 'ping_demo');
+  assert.deepEqual(deltaItemShapeSchema.parse(classified.item), {
+    type: 'tool',
+    server: 'demo-srv',
+    tool: 'ping_demo',
+    args: { msg: 'hello' },
+  });
+  const pres = deltaPresentationSchema.parse(classified.presentation);
+  assert.equal(pres.icon.glyph, 'Toolbox');
+  assert.deepEqual(pres.label, { pending: 'Calling MCP tool', completed: 'Called MCP tool' });
+  assert.equal(pres.title, 'demo-srv / ping_demo');
+
+  // JSON-encoded Arguments string unwraps cleanly; malformed JSON falls back to the raw string.
+  const jsonArgs = classifyToolCall({
+    toolCallId: 'mcp_2',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool thread_history_search',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'thread_history_search',
+      Arguments: '{"query":"test","limit":1}',
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(jsonArgs.item), {
+    type: 'tool',
+    server: 'bb-bridge',
+    tool: 'thread_history_search',
+    args: { query: 'test', limit: 1 },
+  });
+  assert.equal(deltaPresentationSchema.parse(jsonArgs.presentation).title, 'bb-bridge / thread_history_search');
+
+  const malformedArgs = classifyToolCall({
+    toolCallId: 'mcp_3',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'demo-srv',
+      ToolName: 'raw_tool',
+      Arguments: '{not-json',
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(malformedArgs.item), {
+    type: 'tool',
+    server: 'demo-srv',
+    tool: 'raw_tool',
+    args: '{not-json',
+  });
+
+  // Missing Arguments omits args; empty Arguments preserves {}.
+  const noArgs = classifyToolCall({
+    toolCallId: 'mcp_4',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: { ServerName: 'vitals', ToolName: 'system_status' },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(noArgs.item), {
+    type: 'tool',
+    server: 'vitals',
+    tool: 'system_status',
+  });
+  const emptyArgs = classifyToolCall({
+    toolCallId: 'mcp_5',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: { ServerName: 'vitals', ToolName: 'system_status', Arguments: {} },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(emptyArgs.item), {
+    type: 'tool',
+    server: 'vitals',
+    tool: 'system_status',
+    args: {},
+  });
+
+  // Early partial open before rawInput arrives and bare fallback keep type: "tool" without redundant title.
+  const partialOpen = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'mcp_6',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool ping_demo',
+    status: 'in_progress',
+    rawInput: {},
+  });
+  const settledClose = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'mcp_6',
+    sessionUpdate: 'tool_call_update',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool ping_demo',
+    status: 'completed',
+    rawInput: { ServerName: 'demo-srv', ToolName: 'ping_demo', Arguments: { msg: 'hi' } },
+  });
+  assert.equal(partialOpen.item.type, 'tool');
+  assert.equal(settledClose.item.type, 'tool');
+  assert.equal(deltaPresentationSchema.parse(partialOpen.presentation).title, 'ping_demo');
+  assert.equal(deltaPresentationSchema.parse(settledClose.presentation).title, 'demo-srv / ping_demo');
+
+  const bare = classifyToolCall({
+    toolCallId: 'mcp_7',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'call_mcp_tool',
+    rawInput: {},
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(bare.item), {
+    type: 'tool',
+    tool: 'call_mcp_tool',
+  });
+  assert.equal(deltaPresentationSchema.parse(bare.presentation).title, undefined);
+
+  // Overlong or multiline server/tool names stay single-line and bounded.
+  const longName = classifyToolCall({
+    toolCallId: 'mcp_8',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: {
+      ServerName: 'server\nwith\tbreaks',
+      ToolName: 'x'.repeat(200),
+    },
+  });
+  const longPres = deltaPresentationSchema.parse(longName.presentation);
+  assert.ok(longPres.title.length <= 160);
+  assert.equal(/\r|\n/.test(longPres.title), false);
+  assert.equal(longPres.title.endsWith('...'), true);
+
+  // Structural inference handles unnamed lazy events, never hijacks explicit other tool names or title-only events.
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { ServerName: 'github', ToolName: 'list_issues', Arguments: {} },
+    }),
+    'call_mcp_tool',
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      name: 'mcp_github_list_issues',
+      rawInput: { ServerName: 'prod', ToolName: 'lint' },
+    }),
+    null,
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      kind: 'execute',
+      title: 'MCP Tool ping_demo',
+    }),
+    null,
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      name: 'run_command',
+      kind: 'execute',
+      rawInput: { CommandLine: 'echo MCP Tool', ServerName: 's', ToolName: 't' },
+    }),
+    'run_command',
+  );
+
+  // Inline image data URLs are scrubbed and oversized Arguments payloads are bounded to 64K.
+  const scrubbed = classifyToolCall({
+    toolCallId: 'mcp_9',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: {
+      ServerName: 'paper',
+      ToolName: 'upload',
+      Arguments: { nested: [{ img: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' }] },
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(scrubbed.item).args, {
+    nested: [{ img: '[image]' }],
+  });
+
+  const oversized = classifyToolCall({
+    toolCallId: 'mcp_10',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    rawInput: {
+      ServerName: 'paper',
+      ToolName: 'write_html',
+      Arguments: { html: 'a'.repeat(100_000) },
+    },
+  });
+  const oversizedArgs = deltaItemShapeSchema.parse(oversized.item).args;
+  assert.equal(typeof oversizedArgs?.truncated, 'string');
+  assert.ok(oversizedArgs.truncated.length < 66_000);
+  assert.match(oversizedArgs.truncated, /more characters truncated/);
+
+  // Failed call_mcp_tool populates item.error cleanly.
+  const failed = classifyToolCall({
+    toolCallId: 'mcp_11',
+    sessionUpdate: 'tool_call_update',
+    name: 'call_mcp_tool',
+    status: 'failed',
+    rawInput: { ServerName: 'demo-srv', ToolName: 'ping_demo', Arguments: { msg: 'bad' } },
+    content: [{ type: 'content', content: { type: 'text', text: 'MCP server timed out' } }],
+  });
+  assert.equal(deltaItemShapeSchema.parse(failed.item).error, 'MCP server timed out');
+});

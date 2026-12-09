@@ -637,3 +637,45 @@ origWrite('OK\\n');
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /OK/);
 });
+
+test('lazy call_mcp_tool updates with kind execute emit native BB tool deltas through the ACP bridge', posix, async t => {
+  const { root, env } = setupFakeAgy(t, recorder);
+  const base = sessionParams(root, 'lazy-mcp-card');
+  const seenDeltas = [];
+  await withHost({ ...env, AGY_TEST_LAZY_MCP: '1' }, async ({ call, waitFor }) => {
+    const started = await call('thread/start', base);
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    const turn = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789cd',
+      input: [{ type: 'text', text: 'Call ping_demo' }],
+    });
+    assert.ok(turn.result, JSON.stringify(turn));
+
+    await waitFor(message => {
+      if (message.method === 'thread/delta' && Array.isArray(message.params?.deltas)) {
+        seenDeltas.push(...message.params.deltas);
+      }
+      return message.params?.deltas?.some(delta => delta.kind === 'turn.boundary');
+    });
+
+    const opened = seenDeltas.find(delta => delta.kind === 'item.open' && delta.key?.providerItemId === 'call_lazy_mcp_1');
+    const closed = seenDeltas.find(delta => delta.kind === 'item.close' && delta.key?.providerItemId === 'call_lazy_mcp_1');
+    assert.ok(opened, `expected item.open delta, saw: ${JSON.stringify(seenDeltas)}`);
+    assert.ok(closed, `expected item.close delta, saw: ${JSON.stringify(seenDeltas)}`);
+    assert.deepEqual(opened.item, {
+      type: 'tool',
+      server: 'demo-srv',
+      tool: 'ping_demo',
+      args: { msg: 'hello' },
+    });
+    assert.equal(opened.presentation?.icon?.glyph, 'Toolbox');
+    assert.equal(opened.presentation?.title, 'demo-srv / ping_demo');
+    assert.deepEqual(closed.item, opened.item);
+    assert.equal(closed.status, 'completed');
+    assert.equal(closed.resultText, '{"pong":"hello"}');
+  });
+});

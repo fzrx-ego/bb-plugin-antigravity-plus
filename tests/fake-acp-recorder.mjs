@@ -64,6 +64,35 @@ createInterface({ input: process.stdin }).on('line', line => {
       }
       return;
     }
+    if (process.env.AGY_TEST_LAZY_MCP === '1') {
+      const rawInput = { Arguments: { msg: 'hello' }, ServerName: 'demo-srv', ToolName: 'ping_demo' };
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_lazy_mcp_1',
+          name: 'call_mcp_tool',
+          args: rawInput,
+          status: 'in_progress',
+          kind: 'execute',
+          title: 'MCP Tool ping_demo',
+          rawInput,
+        },
+      } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_lazy_mcp_1',
+          name: 'call_mcp_tool',
+          status: 'completed',
+          title: 'MCP Tool ping_demo',
+          content: [{ type: 'content', content: { type: 'text', text: '{"pong":"hello"}' } }],
+        },
+      } });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     if (process.env.AGY_TEST_BUSY_ONCE === '1') {
       if (++prompts === 1) {
         send({ jsonrpc: '2.0', id: m.id, error: {
